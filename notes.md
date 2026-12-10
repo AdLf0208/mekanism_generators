@@ -885,18 +885,133 @@ takes" arithmetic all match `TileEntityGenerator`/`CableUtils` at the tag read.
 5. Everything else from §"Deviations and gaps (slice 1)" is unchanged (fluid capability, GUI,
    `active`, comparator, geometry, side configuration, the other generators, reactors, turbine).
 
+## Slice 3 — the lava tank as a real fluid capability (version 0.2.3, 2026-12-10)
+
+Pin **Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0` (the campaign re-pin; the previous agent's
+manifest re-cut to `0.2.3`/`11cd443` and the `src/runtime.rs` tank tests were kept, the
+helpers finished). This closes gap 2 of §"Deviations and gaps (slice 1)":
+
+> **No fluid capability.** The tank is a saved int; no pipe can fill it and nothing can
+> read it as lava (upstream's `lavaTank` is a fluid handler).
+
+### Upstream rule → the code
+
+| Upstream (`TileEntityHeatGenerator`, tag `v1.21.1-10.7.19.85`) | This port |
+|---|---|
+| `lavaTank` is an `IFluidHandler`, 24 buckets, lava only | `Registrar::block_fluids` on the block key: one 24,000 mB tank (`lava_tanks()`), every face reaches it, fillable and drainable (recorded deviation: upstream lists input sides; there is no side configuration here, as with the fuel slot) |
+| the tank's contents are the generator's lava | the game's `horizon:fluids` keeps contents in the entity's saved `fluids` list (`{Fluid, Amount}`); the tick syncs that entry into the `lava` int at tick start (`lava_in`: lava only, clamped) and writes both back, so a neighbour's fill/extract between ticks and the fuel slot describe one tank |
+
+A fill cannot land mid-tick (the entity is out of the world while it ticks), so the
+sync point is tick start, before fuel conversion; a save from before this declaration
+(no `fluids` list) keeps its `lava` int. Lava-only is enforced by `lava_in` at the sync:
+the generic backend would accept any fluid into a declared tank, as it does for the
+washer's water tank in `mekanism`.
+
+### Red → green
+
+1. **Unit red** (`sdk-tank-red.log`, `cargo_exit 101`): the tank tests landed without
+   the helpers — `cannot find value LAVA_FLUID`, `cannot find function is_lava/lava_in`
+   (12 errors). Implemented `LAVA_FLUID`/`is_lava`/`lava_in` in `runtime.rs`.
+2. **Green**: 32 unit tests (4 new: `only_lava_fills_the_lava_tank`,
+   `a_tank_entry_reads_as_lava_only_when_it_holds_lava`,
+   `the_lava_tank_is_one_24000_tank_every_face_fills_and_drains`,
+   `the_written_tank_entry_is_the_one_the_fluid_capability_reads`), clippy `-D warnings`
+   exit 0, `fmt --check` clean (the previous agent's test lines re-wrapped by `cargo fmt`).
+3. **In-game**: default leg `PASS` + `EXIT:0` (`e2e-tank-default.log`), below.
+4. **Harness red kept** (`e2e-tank-rise-red.log`, `EXIT:1`): the first tank assertion
+   required the level to keep rising after a 200-tick wait; the pump drains its
+   nine-bucket column in ~100 ticks, after which the tank correctly burns down at
+   10 mB/t (7,860 → 5,750 mB, temp 675.5 K throughout). The assertion now checks the
+   rise *while the pump supplies* (successive readings), which is the behaviour.
+
+### Ladder (all through `ports/tools/build-slot.sh`, from inside the port)
+
+| Step | Command | Result | Evidence |
+|---|---|---|---|
+| unit red | `cargo test --offline` | `cargo_exit 101`, 12 errors | `sdk-tank-red.log` |
+| unit tests | `cargo test --offline` | **32 passed**, 0 failed, exit 0 | `sdk-tank-test.log` |
+| lints | `cargo clippy --all-targets --offline -- -D warnings` | exit 0, 0 warnings | `sdk-tank-clippy.log` |
+| format | `cargo fmt --check` | clean (after one `cargo fmt` of the landed test lines) | `sdk-tank-fmt.log` |
+| build ×2 | `rm -f Cargo.lock` + `cargo horizon-mod build` | byte-identical (`cmp` exit 0) | `sdk-tank-build.log` |
+| registry check | `cargo horizon-mod check mekanismgenerators.hmod` (with `HORIZON_SDK_BASE` at the pin's channel) | `0.2.3 (native-mod, format native-1/11cd443…/e59da90…, for 26.3)`, **36,768 B**, exit 0 | `sdk-tank-check.log` |
+| fits | `cargo horizon-mod fits … --build 11cd4438…` | `11cd443  made for`, exit 0 | `sdk-tank-fits.log` |
+| launcher game | `tools/build-game.sh build` (this package + `mekanism` + staged `rangedpumps`, its staged copy re-pinned to `11cd443` in staging only — the port tree is untouched) | `native-11cd443-7e28f549ab23`, 3 mods carried, exit 0 | `mekanismgenerators-e2e/build-game-tank.log` |
+| in-game | `BUILD_LOCAL=1 build-slot.sh e2e -- … -- tools/e2e.sh` | `PASS` + `EXIT:0` | `mekanismgenerators-e2e/e2e-tank-default.log` |
+| fail-capable | `SELFTEST=tank` | `FAIL` + `EXIT:1` | `mekanismgenerators-e2e/e2e-tank-selftest.log` |
+| log checker | `check-e2e-logs.py mekanismgenerators --strict` | exit 0 (below) | this section |
+
+**Package:** `mekanismgenerators.hmod` **36,768 B**, SHA-256
+`a0b5c860f7b75802c0781fb8159c25d4c998d727cf0a8047f031d5b0f523dc9a` (a copy with its hash
+is in `ports/_shared/evidence/mekanismgenerators/`).
+
+### The in-game check (quoted from `e2e-tank-default.log`)
+
+The pump differential: the never-fuelled second generator at `0,100,4`, first with no
+pump beside it, then with `rangedpumps:pump` at `1,100,4` (range set to 0) drawing a
+still-lava column at `1,98..90,4`:
+
+```
+  pump absent: mekanismgenerators:heat_generator at 0,100,4: 0/160000 FE, lava 0/24000 mB, temp 300.0 K, producing 0 FE/t, burning false, facing north, fuel empty, t=1270
+  pump: mekanismgenerators:heat_generator at 0,100,4: 1699/160000 FE, lava 4650/24000 mB, temp 614.4 K, producing 86 FE/t, burning true, facing north, fuel empty, t=1322
+  pump: mekanismgenerators:heat_generator at 0,100,4: 4569/160000 FE, lava 7360/24000 mB, temp 662.0 K, producing 106 FE/t, burning true, facing north, fuel empty, t=1351
+  lava rose while the pump supplied it: 4650 -> 7360 mB
+  pump, later: mekanismgenerators:heat_generator at 0,100,4: 16784/160000 FE, lava 7260/24000 mB, temp 675.5 K, producing 112 FE/t, burning true, facing north, fuel empty, t=1461
+```
+
+What it proves: the tank filled **through the capability** (the pump only pushes via
+`horizon:fluids` `insert`), the lava **rose** (4,650 → 7,360 mB between successive
+readings) with the **fuel slot empty throughout**, and the generator burned that lava
+into heat (**temp 675.5 K**, `producing 112 FE/t` — the settled fuelled rate) while the
+same generator with the pump absent stayed at `lava 0` / `temp 300.0 K`. The control
+leg (unmodified game) and all slice-2 legs (hopper fuel, 112 FE/t, front-face emission,
+full-buffer, persistence) pass in the same run. `SELFTEST=tank` inverts the tank
+assertion: `FAIL … EXIT:1`.
+
+### Coverage after this slice
+
+| Family (jar) | State | Where |
+|---|---|---|
+| fuel slot → lava, capacitor, Carnot, FE buffer + front-face emission | `tested` | slices 1–2 legs, still green in this run |
+| **lava tank as a fluid capability** (`horizon:fluids` fill/drain, lava-only sync) | `tested` | this leg: pump differential above, `SELFTEST=tank` invert |
+| `/mekanismgenerators info` / `energy` | `tested` | every step asserts the parsed line |
+| block, item, pickaxe tag, creative tab | `tested` | placement + `Unknown block type` control |
+| the carried recipe (`heat_generator.json`) | `blocked(no c:ingots/osmium provider)` | unchanged; the game logs `recipes: invalid ingredient … "#c:ingots/osmium"`; not claimed |
+| GUI/menu, `active` model + light, comparator, custom shape, side configuration | `not ported` | §"Deviations and gaps" 3–8 (gap 2 closed by this slice) |
+| the other generators, reactors, turbine, suit modules | `not ported` | §"Deviations and gaps" 11 |
+
+No upstream defect was found in this family: the tank size, lava-only rule and
+fill-from-neighbours behaviour match `lavaTank` at the tag read.
+
+### Gaps after slice 3
+
+1. ~~No fluid capability~~ — **closed**: the tank is a declared `horizon:fluids`
+   capability, synced with the `lava` int every tick; a pump fills it and the
+   generator burns that lava with an empty fuel slot.
+2. The backend accepts any fluid into the declared tank (generic pin behaviour);
+   lava-only is enforced at the tick sync (`lava_in`), so a foreign fluid pushed in
+   reads as no fuel and is overwritten by the next write-back — recorded, matching
+   how the `mekanism` washer's tank-only-by-machine water rule works at this pin.
+3. Every face fills and drains (no side configuration), as gap 6 already recorded
+   for the fuel slot and the FE buffer.
+4. Everything else from §"Deviations and gaps (slice 1)" is unchanged (GUI, `active`,
+   comparator, geometry, the other generators, reactors, turbine).
+
 ## Next slice
 
-The next family in the port's own gap list is **gap 2, the lava tank as a real fluid capability**
-(`Registrar::block_fluids` on the block key, a `ModFluidTanks` handler holding
-`mekanismgenerators:lava`): upstream's `lavaTank` is an `IFluidHandler`, so today a pipe can neither
-fill it nor read it, and the passive lava-side heat can only be reached from the fuel slot. It is a
-`machines` feature (`block_fluids`, one tank, no new block or renderer), and it is provable in game
-with the same two-mod build plus `rangedpumps` (also ported): `rangedpumps:pump` pushes the fluid it
-holds into every adjacent handler, so with the pump drawing lava and the generator beside it,
-`/mekanismgenerators info 0 100 0` must show a **rising `lava`** (`lava N/24000 mB`, N > 0 with an
-empty fuel slot) and — with no lava beside the block and no fuel — a `temp` above **300.0 K** after
-the tank fills, while the same run with the pump absent keeps `lava 0` and `temp 300.0 K`. The
-recipe family stays `blocked(no c:ingots/osmium provider)`.
+The next family in the port's own gap list is **gap 4, GUI/menu + the `active` block
+state and comparator** (§"Deviations and gaps" 3, 4 and 8; "Next slices" 4). It fits
+the tier as a **machines** feature (`block_entity_container` already declares the fuel
+slot; this adds its menu and the `active` state the carried model already names), and
+it is provable in game on the same two/three-mod launcher build: with the pump filling
+the tank and the generator burning (`burning true`, temp 675.5 K) but the fuel slot
+empty, `ctl block 0 100 4` must report the block in its **active** state (and the
+relaunch leg must still read back FE/lava/heat), while the same generator at ambient
+with an empty tank reads the idle state; the menu leg asserts a coal inserted through
+the menu's slot is consumed by the existing fuel rule. The recipe family stays
+`blocked(no c:ingots/osmium provider)`.
+
+(The gap-2 paragraph this replaces — *"upstream's `lavaTank` is an `IFluidHandler`, so
+today a pipe can neither fill it nor read it…"* — is closed by slice 3 above.)
 
 Skills: superpowers/using-superpowers,brainstorming,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices

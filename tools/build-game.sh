@@ -2,7 +2,12 @@
 # Build the launcher game this port's e2e needs: **this package plus the parent
 # port `mekanism`**, so the energy emission can be proven against a real
 # acceptor (`mekanism:basic_energy_cube`, a storage block that takes FE and
-# never pulls) instead of a stub.
+# never pulls) instead of a stub, **plus `rangedpumps`**, so the lava tank's
+# fluid capability can be proven against a real pusher (the pump draws still
+# lava and pushes into adjacent fluid handlers). The rangedpumps port tree
+# still pins the retired SDK, so its **staged copy** is re-pinned to the
+# campaign pin (and its stale `.horizon` dropped) here in staging only; the
+# port tree itself is read-only for this job.
 #
 # `ports/tools/launcher-game.sh` builds one port; the launcher itself takes a
 # folder of mods (`native-build FOLDER` — "a mod folder … or a folder of them"),
@@ -27,6 +32,8 @@ LAUNCHER_DIR=$CAMPAIGN_PORTS/_shared/bin/launcher-$LAUNCHER_VERSION
 LAUNCHER=$LAUNCHER_DIR/horizon-launcher
 PIN=$(sed -n 's/^SDK_PIN=\([0-9a-f]\{7\}\).*/\1/p' "$TOOLS/launcher-game.sh" | head -1)
 PIN=${PIN:-0a875da}
+SDK_PIN=$(sed -n 's/^SDK_PIN=\([0-9a-f]\{40\}\).*/\1/p' "$TOOLS/launcher-game.sh" | head -1)
+SDK_PIN=${SDK_PIN:-11cd4438f756aa5ed1fb90802dfde0cf7a9e38be}
 RES_VERSION=26.3
 E2E_ROOT=${HORIZON_E2E_ROOT:-$HOME/.cache/horizon-e2e}
 DATA=$E2E_ROOT/root/data
@@ -41,7 +48,11 @@ say() { printf '%s: %s\n' "${0##*/}" "$*" >&2; }
 die() { printf '%s: %s\n' "${0##*/}" "$*" >&2; exit "${2:-1}"; }
 
 launcher() {
+    # At the 11cd443 pin the launcher's built-in base (GitHub releases) 404s the
+    # SDK, so the campaign's local signed channel is named explicitly, as
+    # `ports/tools/launcher-game.sh` does.
     env XDG_DATA_HOME="$DATA" XDG_CONFIG_HOME="$CONFIG" HOME="$HOME_DIR" \
+        HORIZON_SDK_BASE="${HORIZON_SDK_BASE:-$CLONE/ports/_shared/sdk/$PIN/channel}" \
         "$LAUNCHER" "$@"
 }
 
@@ -105,7 +116,13 @@ cmd_build() {
     rm -rf "$stage"
     stage_mod "$PORT" "$stage/$MOD"
     stage_mod "$PARENT" "$stage/mekanism"
-    say "native-build $stage ($MOD + mekanism) against $tag"
+    stage_mod "$CLONE/ports/rangedpumps" "$stage/rangedpumps"
+    # The pump's tree still pins the retired SDK; the launcher refuses a mixed
+    # build, so the staged copy alone is re-pinned to this pin.
+    rm -rf "$stage/rangedpumps/.horizon"
+    sed -i 's/^horizon = ".*"/horizon = "'"$SDK_PIN"'"/' "$stage/rangedpumps/horizon-mod.toml" \
+        || die "could not re-pin the staged rangedpumps copy" 10
+    say "native-build $stage ($MOD + mekanism + rangedpumps) against $tag"
     launcher native-build "$stage" --instance "$INSTANCE" --trust-native-code --json >&2 \
         || die "horizon-launcher native-build failed" 10
     # The version the launcher *selected for the instance* is the build, whether

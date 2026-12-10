@@ -31,6 +31,12 @@
 #  - control "drain": with room again, the lava falls 10 mB/t and the buffer
 #    grows, so the space is what gates the fuel;
 #  - persistence: FE, lava and the capacitor's heat survive save + relaunch;
+#  - **the lava tank is a fluid capability**: with a `rangedpumps:pump` beside
+#    the unfuelled second generator drawing still lava from below and pushing
+#    into every adjacent fluid handler, the generator's `lava` rises with an
+#    empty fuel slot and its `temp` climbs above 300.0 K as it burns that lava;
+#    before the pump arrives the same generator reads `lava 0`, `temp 300.0 K`.
+#    The game must also carry `rangedpumps`. `SELFTEST=tank` inverts this leg.
 #  - **the front face emits**: with a `mekanism:basic_energy_cube` (a storage
 #    block that takes FE and never pulls) on the generator's `facing` side, the
 #    cube is charged at the generator's own rate (~112 FE/t) while the generator
@@ -80,7 +86,7 @@ rm -f "$SOCK"
 
 ctl() { "$CTL" --socket "$SOCK" "$@"; }
 say() { ctl chat "/$1" >/dev/null; }
-fail() { echo "FAIL: $*" >&2; ctl logs --lines 80 >&2 || true; exit 1; }
+fail() { echo "FAIL: $*" >&2; ctl logs --lines 80 >&2 || true; echo "FAIL: $*" >&2; exit 1; }
 
 cleanup() {
     local status=$?
@@ -165,6 +171,7 @@ mek_energy_of() { sed -nE 's/.*: ([0-9]+)\/[0-9]+ FE.*/\1/p' <<<"$1"; }
 # The energy in an info line: the number before "/<capacity> FE".
 energy_of() { sed -nE 's/.* at [-0-9]+,[-0-9]+,[-0-9]+: ([0-9]+)\/[0-9]+ FE.*/\1/p' <<<"$1"; }
 lava_of() { sed -nE 's/.*lava ([0-9]+)\/[0-9]+ mB.*/\1/p' <<<"$1"; }
+temp_of() { sed -nE 's/.*temp ([0-9.]+) K.*/\1/p' <<<"$1"; }
 produced_of() { sed -nE 's/.*producing ([0-9]+) FE\/t.*/\1/p' <<<"$1"; }
 burning_of() { sed -nE 's/.*burning (true|false).*/\1/p' <<<"$1"; }
 
@@ -383,6 +390,68 @@ back=$(mek_energy_of "$(mek_info 0 100 1)")
 [ "$back" = 0 ] || fail "the back cube was charged ($back FE) after the front one was removed"
 ctl command "setblock 0 100 1 minecraft:air" >/dev/null
 
+echo "== the lava tank is a real fluid capability (pump differential) =="
+# The second generator at 0,100,4 has never had fuel: with no pump beside it
+# it reads lava 0 at ambient (asserted above, restated here as the pump-absent
+# half of the differential).
+plain_line=$(info 0 100 4)
+echo "  pump absent: $plain_line"
+[ "$(lava_of "$plain_line")" = 0 ] || fail "the unfuelled generator holds lava with no pump: $plain_line"
+[ "$(temp_of "$plain_line")" = "300.0" ] || fail "the unfuelled generator is hot with no pump: $plain_line"
+case "$plain_line" in
+    *"fuel empty"*) ;;
+    *) fail "the second generator's fuel slot is not empty: $plain_line" ;;
+esac
+# A still-lava column under the pump's east face (the arena floor is carved
+# out at x=1,z=4), then the pump itself face-adjacent to the generator, so the
+# pump's fill-neighbours push reaches this generator and no other handler.
+ctl command "fill 1 99 4 1 99 4 minecraft:air" >/dev/null
+ctl command "fill 1 98 4 1 90 4 minecraft:lava" >/dev/null
+place 1 100 4 rangedpumps:pump
+say "rangedpumps range 1 100 4 0"
+ctl wait 20 >/dev/null
+tank_line=""
+tank_lava=0
+prev_lava=0
+rose=""
+for _ in $(seq 1 60); do
+    ctl wait 20 >/dev/null
+    tank_line=$(info 0 100 4)
+    tank_lava=$(lava_of "$tank_line")
+    tank_temp=$(temp_of "$tank_line")
+    echo "  pump: $tank_line"
+    # Rising while the pump supplies: a later reading holds more lava than
+    # the previous one (the pump's buckets out-run the 10 mB/t burn).
+    if [ "${tank_lava:-0}" -gt "$prev_lava" ] && [ "$prev_lava" -gt 0 ]; then
+        rose="$prev_lava -> $tank_lava mB"
+    fi
+    prev_lava=${tank_lava:-0}
+    if [ -n "$rose" ] && awk -v t="${tank_temp:-300.0}" 'BEGIN { exit !(t > 300.0) }'; then
+        break
+    fi
+    tank_line=""
+done
+[ -n "$rose" ] || fail "the pump never filled the tank: the generator stayed at lava 0 / 300.0 K ($tank_line)"
+case "$tank_line" in
+    *"fuel empty"*) ;;
+    *) fail "lava arrived but the fuel slot is not empty: $tank_line" ;;
+esac
+if [ "$SELFTEST" = tank ]; then
+    fail "SELFTEST=tank flipped: the pump filled the tank as it should ($rose, temp $(temp_of "$tank_line") K)"
+fi
+echo "  lava rose while the pump supplied it: $rose"
+# And it keeps burning that lava with no fuel: temp stays above ambient and
+# lava is still in the tank a little later (the column is finite, so the
+# level may fall once the pump's sources are gone — that is the burn).
+ctl wait 100 >/dev/null
+later_line=$(info 0 100 4)
+later_lava=$(lava_of "$later_line")
+echo "  pump, later: $later_line"
+[ "${later_lava:-0}" -gt 0 ] \
+    || fail "the filled lava vanished instead of burning down: $later_line"
+awk -v t="$(temp_of "$later_line")" 'BEGIN { exit !(t > 300.0) }' \
+    || fail "the tank filled but the generator stayed at ambient: $later_line"
+
 echo "== control: a full buffer produces no FE and burns nothing =="
 set_energy 0 100 0 160000
 ctl wait 20
@@ -434,4 +503,4 @@ if [ "$SELFTEST" = 1 ]; then
     echo "SELFTEST finished without failing (this is a bug in the test)"
     exit 1
 fi
-echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, and the FE, lava and heat survive a save and relaunch"
+echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, a pump beside an unfuelled generator fills its lava tank through the fluid capability so the lava rises and the temp climbs above 300.0 K with an empty fuel slot while the same generator without the pump stays at lava 0 and 300.0 K, and the FE, lava and heat survive a save and relaunch"

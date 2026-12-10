@@ -259,6 +259,27 @@ pub fn may_inspect(op: bool, same_level: bool, distance: f64) -> bool {
     op || (same_level && distance <= INSPECT_RANGE)
 }
 
+/// The one fluid the lava tank holds and accepts (`lavaTank`, lava only).
+pub const LAVA_FLUID: &str = "minecraft:lava";
+
+/// Whether `fluid` is the tank's fluid.
+#[must_use]
+pub fn is_lava(fluid: &str) -> bool {
+    fluid == LAVA_FLUID
+}
+
+/// The lava a tank entry contributes: its amount clamped to the tank when it
+/// holds lava, and none for any other fluid (the tank is lava-only, so a
+/// foreign entry is not fuel).
+#[must_use]
+pub fn lava_in(fluid: &str, amount: i32) -> i32 {
+    if is_lava(fluid) {
+        amount.clamp(0, LAVA_CAPACITY)
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,5 +589,33 @@ mod tests {
         assert!(may_inspect(false, true, 3.0), "a player in reach");
         assert!(!may_inspect(false, true, 8.5), "out of reach");
         assert!(!may_inspect(false, false, 1.0), "another level");
+    }
+
+    #[test]
+    fn only_lava_fills_the_lava_tank() {
+        assert!(is_lava(LAVA_FLUID), "the tank takes its own fluid");
+        assert!(!is_lava("minecraft:water"), "and refuses any other");
+        assert!(!is_lava("minecraft:empty"));
+        assert!(!is_lava(""));
+    }
+
+    #[test]
+    fn a_tank_entry_reads_as_lava_only_when_it_holds_lava() {
+        assert_eq!(
+            lava_in(LAVA_FLUID, 10_730),
+            10_730,
+            "the amount comes through"
+        );
+        assert_eq!(
+            lava_in(LAVA_FLUID, LAVA_CAPACITY + 5),
+            LAVA_CAPACITY,
+            "an overfull entry is clamped to the tank"
+        );
+        assert_eq!(
+            lava_in("minecraft:water", 5_000),
+            0,
+            "the tank is lava-only"
+        );
+        assert_eq!(lava_in(LAVA_FLUID, -4), 0, "a negative amount is none");
     }
 }

@@ -10,12 +10,12 @@
 use mod_api::{
     self, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent, BlockEntityTickReply,
     BlockEntityTicksEvent, BlockPart, Compound, Direction, ENERGY, Host, HostTransaction,
-    ItemStack, LevelRef, LevelSide, ModContainer, ModEnergyBuffer, ServerHost, Tag,
+    ItemStack, LevelRef, LevelSide, ModContainer, ModEnergyBuffer, ModFluidTanks, ServerHost, Tag,
 };
 
 use crate::runtime::{
     AMBIENT_TEMPERATURE, CAPACITY, Environment, HEAT_CAPACITY, HeatGenerator, LAVA_CAPACITY,
-    MAX_OUTPUT,
+    LAVA_FLUID, MAX_OUTPUT, lava_in,
 };
 
 /// The slice's one block; the block entity type declared for it carries the
@@ -72,6 +72,39 @@ pub(crate) fn battery() -> ModEnergyBuffer {
     }
 }
 
+/// The generator's fluid tank, as `Registrar::block_fluids` declares it: one
+/// 24,000 mB tank every face reaches, fillable and drainable (upstream's
+/// `lavaTank` is an `IFluidHandler` on the input sides; this slice's recorded
+/// deviation is that every face reaches it, as the fuel slot does — there is
+/// no side configuration). What the tank holds lives in the entity's saved
+/// `fluids` list, the shape the game's own `horizon:fluids` capability reads
+/// and writes; lava-only is enforced by [`lava_in`] when the tick syncs it
+/// into the generator's int.
+pub(crate) fn lava_tanks() -> ModFluidTanks {
+    // `ModFluidTanks` is `#[non_exhaustive]`: filled one field at a time.
+    let mut tanks = ModFluidTanks::default();
+    tanks.tanks = vec![LAVA_CAPACITY];
+    tanks.faces = std::array::from_fn(|_| vec![0]);
+    tanks.inputs = vec![0];
+    tanks.outputs = vec![0];
+    tanks
+}
+
+/// The first tank's entry in a saved compound, as the game's `fluids` list
+/// keeps it (`{Fluid, Amount}`); `None` when the compound carries no tank
+/// list yet (a save from before this declaration, whose `lava` int stands).
+fn tank_entry(saved: &Tag) -> Option<(String, i32)> {
+    let Tag::List(list) = saved.get("fluids")? else {
+        return None;
+    };
+    let entry = list.first()?;
+    let fluid = match entry.get("Fluid") {
+        Some(Tag::String(fluid)) => fluid.to_string_lossy(),
+        _ => "minecraft:empty".to_owned(),
+    };
+    Some((fluid, int(entry, "Amount")))
+}
+
 /// The generator saved in a block entity's compound; a fresh one is empty and
 /// ambient.
 pub(crate) fn read(saved: &Tag) -> HeatGenerator {
@@ -94,6 +127,19 @@ pub(crate) fn write(saved: &mut Tag, state: &HeatGenerator, produced: i32, burni
     nbt.insert("heat".into(), Tag::Double(state.heat.to_bits()));
     nbt.insert("produced".into(), Tag::Int(produced));
     nbt.insert("burning".into(), Tag::Int(i32::from(burning)));
+    // The fluid capability's own view of the same tank: one entry, lava when
+    // it holds any, `minecraft:empty` otherwise, so a neighbour's fill or
+    // drain (which writes this list between ticks) and the `lava` int above
+    // describe one tank.
+    let fluid: &str = if state.lava > 0 {
+        LAVA_FLUID
+    } else {
+        "minecraft:empty"
+    };
+    let mut entry = Compound::new();
+    entry.insert("Fluid".into(), Tag::String(fluid.into()));
+    entry.insert("Amount".into(), Tag::Int(state.lava));
+    nbt.insert("fluids".into(), Tag::List(vec![Tag::Compound(entry)]));
 }
 
 /// A saved int, 0 when absent or of another type.
@@ -345,6 +391,14 @@ impl BlockEntityPart for HeatGeneratorPart {
         let mut saved = Tag::Compound(std::mem::take(&mut event.entity.nbt));
         let before = read(&saved);
         let mut state = before;
+        // A neighbour pushes or pulls through `horizon:fluids` between this
+        // block's ticks (this entity is out of the world while it ticks, so
+        // no fill lands mid-tick): the tank list is the authority, and the
+        // `lava` int is only its mirror from the last write. No list yet
+        // (an older save) keeps the int.
+        if let Some((fluid, amount)) = tank_entry(&saved) {
+            state.lava = lava_in(&fluid, amount);
+        }
         let mut fuel_used = false;
         if let Some(stack) = event.entity.items[FUEL_SLOT].clone()
             && state.accept_fuel(burn_time(host, &stack))
@@ -397,6 +451,43 @@ mod tests {
         );
         assert_eq!(buffer.insert_faces, [false; 6]);
         assert_eq!(buffer.extract_faces, [true; 6]);
+    }
+
+    #[test]
+    fn the_lava_tank_is_one_24000_tank_every_face_fills_and_drains() {
+        let tanks = lava_tanks();
+        assert_eq!(tanks.tanks, vec![LAVA_CAPACITY], "one 24,000 mB tank");
+        assert_eq!(
+            tanks.faces,
+            std::array::from_fn(|_| vec![0]),
+            "every face reaches the tank: there is no side configuration"
+        );
+        assert_eq!(tanks.inputs, vec![0], "a pipe may fill it");
+        assert_eq!(tanks.outputs, vec![0], "and may read it");
+    }
+
+    #[test]
+    fn the_written_tank_entry_is_the_one_the_fluid_capability_reads() {
+        let mut saved = Tag::Compound(Compound::new());
+        let state = HeatGenerator::from_saved(0, 10_730, 3_000.0);
+        write(&mut saved, &state, 0, false);
+        assert_eq!(
+            tank_entry(&saved),
+            Some((LAVA_FLUID.to_owned(), 10_730)),
+            "the capability's list carries the same lava the int does"
+        );
+        let empty = HeatGenerator::new();
+        write(&mut saved, &empty, 0, false);
+        assert_eq!(
+            tank_entry(&saved),
+            Some(("minecraft:empty".to_owned(), 0)),
+            "an empty tank reads empty, in place"
+        );
+        assert_eq!(
+            tank_entry(&Tag::Compound(Compound::new())),
+            None,
+            "no list yet: an older save keeps its `lava` int"
+        );
     }
 
     #[test]

@@ -69,6 +69,7 @@ impl Hooks for Mod {
         let block = registrar.block_key(heat_generator::GENERATOR);
         registrar.block_container(&block, heat_generator::container());
         registrar.block_energy(&block, heat_generator::battery());
+        registrar.block_fluids(&block, heat_generator::lava_tanks());
         let kind = heat_generator::declare(registrar);
         if let Err(error) = registrar.block_entity_part(&kind, heat_generator::HeatGeneratorPart) {
             context.refuse(&error.to_string());

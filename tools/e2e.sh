@@ -63,6 +63,18 @@
 #    `trunc(50 x brightness x peak)`) and reads `active=true`; at night it
 #    produces 0 / `active=false`; a shaded twin under a stone roof makes
 #    nothing in daytime. `SELFTEST=solar` inverts the noon assertion.
+#  - **the Solar Generator emits down at the doubled peak**: the (preloaded)
+#    buffer pushes into a `mekanism:basic_energy_cube` below it at
+#    `2 * trunc(50 * peak)` FE/t (88 FE/t in the plains) while a control cube
+#    above it stays at 0; `SELFTEST=solar-emit` inverts the gain assertion.
+#  - **the Advanced Solar Generator averages nine cells**: at a clear noon
+#    it produces the jar's exact `trunc(300 x brightness x average peak)`
+#    FE/t (264 FE/t in the plains, `cells 9/9`) with `active=true`; a twin
+#    roofed over its nine cells and itself at night produce 0 inactive; a
+#    preloaded buffer emits into a cube below and then in front at the
+#    doubled average peak (528 FE/t in the plains) by exact tick-stamped
+#    accounting while a cube above stays at 0. `SELFTEST=advanced-solar`
+#    inverts the emit assertion.
 #  - **the front face emits**: with a `mekanism:basic_energy_cube` (a storage
 #    block that takes FE and never pulls) on the generator's `facing` side, the
 #    cube is charged at the generator's own rate (~112 FE/t) while the generator
@@ -202,6 +214,7 @@ produced_of() { sed -nE 's/.*producing ([0-9]+) FE\/t.*/\1/p' <<<"$1"; }
 sees_of() { sed -nE 's/.*sees_sun (true|false).*/\1/p' <<<"$1"; }
 peak_of() { sed -nE 's/.*peak ([0-9.]+),.*/\1/p' <<<"$1"; }
 day_of() { sed -nE 's/.* day ([0-9]+),.*/\1/p' <<<"$1"; }
+t_of() { sed -nE 's/.* t=([0-9]+).*/\1/p' <<<"$1"; }
 # The jar's solar production for one tick, recomputed from the info line's
 # parsed `peak` and `day`: trunc(50 * sunBrightness(day) * peak), sun
 # brightness per WorldUtils.getSunBrightness (partial tick 1.0, clear sky).
@@ -214,6 +227,21 @@ if f < 0: f += 1.0
 b = 1.0 - (math.cos(f * 2 * math.pi) * 2.0 + 0.2)
 b = min(1.0, max(0.0, b)); b = 1.0 - b
 print(int(50 * (b * 0.8 + 0.2) * peak))
+PY
+}
+cells_of() { sed -nE 's/.*cells ([0-9]+)\/9.*/\1/p' <<<"$1"; }
+# The jar's advanced production for one tick, recomputed from the info
+# line's parsed average `peak` and `day` (all nine cells seeing the sun):
+# trunc(300 * sunBrightness(day) * peak), clear sky.
+expected_advanced() { # expected_advanced DAY PEAK
+    python3 - "$1" "$2" <<'PY'
+import math, sys
+day, peak = int(sys.argv[1]), float(sys.argv[2])
+f = ((day + 1) % 24000) / 24000.0 - 0.25
+if f < 0: f += 1.0
+b = 1.0 - (math.cos(f * 2 * math.pi) * 2.0 + 0.2)
+b = min(1.0, max(0.0, b)); b = 1.0 - b
+print(int(300 * (b * 0.8 + 0.2) * peak))
 PY
 }
 burning_of() { sed -nE 's/.*burning (true|false).*/\1/p' <<<"$1"; }
@@ -327,6 +355,7 @@ control_leg() {
         ctl command "setblock 0 100 0 $GENERATOR" >/dev/null || true
         ctl command "setblock 0 100 1 mekanismgenerators:solar_generator" >/dev/null || true
         ctl command "setblock 0 100 2 mekanismgenerators:wind_generator" >/dev/null || true
+        ctl command "setblock 0 100 5 mekanismgenerators:advanced_solar_generator" >/dev/null || true
         ctl give "$GENERATOR" 1 >/dev/null 2>&1 || true
         ctl wait 6
         local placed
@@ -339,6 +368,9 @@ control_leg() {
         placed=$(ctl block 0 100 2 | jq -r '.name // .block // ""')
         echo "  placed wind block: $placed"
         [ "$placed" = "minecraft:air" ] || fail "the control game holds $placed, so the wind block id was known"
+        placed=$(ctl block 0 100 5 | jq -r '.name // .block // ""')
+        echo "  placed advanced block: $placed"
+        [ "$placed" = "minecraft:air" ] || fail "the control game holds $placed, so the advanced block id was known"
         ctl inventory | jq -e --arg item "$GENERATOR" \
             '[(.hotbar // [])[], (.main // [])[] | select(.item == $item)] | length == 0' >/dev/null \
             || fail "the control game gave a heat generator item"
@@ -683,6 +715,79 @@ night_state=$(block_state_of 8 100 8)
 echo "  solar state at night: $night_state"
 [ "$(active_of 8 100 8)" != true ] || fail "the night generator reads active=true: $night_state"
 ctl command "time set 6000" >/dev/null
+ctl wait 20 >/dev/null
+
+echo "== the Solar Generator emits down at the doubled peak into the cube below =="
+# Jar rule (slice 5): emission is bottom-only at 2 * trunc(50 * peak) per tick
+# (TileEntityGenerator.updateMaxOutputRaw doubles the raw peak). The peak is
+# parsed from the generator's own info line BEFORE any cube is placed; the
+# expected gain and its tolerance are stated up front, before the wait:
+# over ~100 ticks the cube below must gain emit_rate * 100 FE, accepted
+# within [80%, 130%] (the window absorbs the chat latency between the two
+# cube readings, as the heat leg's 9000-15000 window for 11200 does; a
+# merely production-rate push at 44 FE/t would land near 4,400 FE and
+# fail). The exact rate proof is tick-stamped: the solar info lines before
+# and after carry the buffer and the world time `t=` of the same tick, with
+# production 0 throughout (the cube above covers the sky-read cell), so
+# the buffer fall between them must equal emit_rate * (t1 - t0) exactly,
+# with no latency window at all.
+# The buffer is preloaded to 20,000 FE first: noon production is only
+# 44 FE/t, so an unpreloaded generator could never fill a cube at 88 FE/t,
+# and the control cube above covers the cell the sky read uses, so the
+# preloaded drain is what the gain measures either way.
+emit_solar_line=$(info 8 100 8)
+emit_peak=$(peak_of "$emit_solar_line")
+emit_rate=$(python3 - "$emit_peak" <<'PY'
+import sys
+print(2 * int(50 * float(sys.argv[1])))
+PY
+)
+emit_expected=$((emit_rate * 100))
+emit_low=$((emit_expected * 80 / 100))
+emit_high=$((emit_expected * 130 / 100))
+echo "  solar before cubes: $emit_solar_line"
+echo "  derived emit rate: 2 * trunc(50 * peak $emit_peak) = $emit_rate FE/t; expected gain over ~100 ticks = $emit_expected FE, accepted range [$emit_low, $emit_high] (80%-130%)"
+[ "$emit_rate" -gt 0 ] || fail "could not derive a positive emit rate from peak '$emit_peak': $emit_solar_line"
+place 8 99 8 "$CUBE"
+place 8 101 8 "$CUBE"
+set_energy 8 100 8 20000
+emit_solar_loaded=$(info 8 100 8)
+echo "  solar preloaded, cubes in place: $emit_solar_loaded"
+below0=$(mek_energy_of "$(mek_info 8 99 8)")
+above0=$(mek_energy_of "$(mek_info 8 101 8)")
+echo "  cube below: $below0 FE, cube above: $above0 FE (baselines)"
+ctl wait 100
+below1=$(mek_energy_of "$(mek_info 8 99 8)")
+above1=$(mek_energy_of "$(mek_info 8 101 8)")
+emit_solar_after=$(info 8 100 8)
+emit_gain=$((below1 - below0))
+echo "  cube below: $below0 -> $below1 FE (gain $emit_gain over ~100 ticks, expected ~$emit_expected FE in [$emit_low, $emit_high])"
+echo "  cube above: $above0 -> $above1 FE"
+echo "  solar after: $emit_solar_after"
+[ "$above0" = 0 ] || fail "the control cube above did not start at 0 FE ($above0)"
+[ "$above1" = 0 ] || fail "the cube above was charged ($above1 FE): the emit side is not bottom-only"
+[ "$emit_gain" -ge "$emit_low" ] && [ "$emit_gain" -le "$emit_high" ] \
+    || fail "the cube below gained $emit_gain FE in ~100 ticks, expected ~$emit_expected FE (2 * trunc(50 * peak $emit_peak) = $emit_rate FE/t) in [$emit_low, $emit_high]: $emit_solar_after"
+# Exact tick-stamped rate proof: both solar lines carry the buffer and the
+# world time of the tick that wrote them, and production was 0 at both
+# ends (the cube above shades the sky-read cell for the whole window), so
+# the buffer fall must be exactly emit_rate per elapsed tick.
+emit_b0=$(energy_of "$emit_solar_loaded")
+emit_b1=$(energy_of "$emit_solar_after")
+emit_t0=$(t_of "$emit_solar_loaded")
+emit_t1=$(t_of "$emit_solar_after")
+emit_dt=$((emit_t1 - emit_t0))
+emit_moved=$((emit_b0 - emit_b1))
+emit_exact=$((emit_rate * emit_dt))
+echo "  exact accounting: buffer $emit_b0 -> $emit_b1 FE over t=$emit_t0 -> $emit_t1 (${emit_dt} ticks, produced $(produced_of "$emit_solar_loaded") then $(produced_of "$emit_solar_after") FE/t), moved $emit_moved FE = $emit_rate FE/t x $emit_dt ticks = $emit_exact FE"
+[ "$(produced_of "$emit_solar_loaded")" = 0 ] || fail "the preloaded generator produced FE under the above cube, so the buffer fall is not emission alone: $emit_solar_loaded"
+[ "$(produced_of "$emit_solar_after")" = 0 ] || fail "the generator produced FE during the emit window, so the buffer fall is not emission alone: $emit_solar_after"
+[ "$emit_moved" = "$emit_exact" ] \
+    || fail "the buffer fell $emit_moved FE in $emit_dt ticks, not exactly $emit_rate FE/t x $emit_dt = $emit_exact FE"
+if [ "$SELFTEST" = solar-emit ]; then
+    fail "SELFTEST=solar-emit flipped: the cube below gained $emit_gain FE at $emit_rate FE/t as it should (expected ~$emit_expected FE)"
+fi
+echo "  emit-down proven: below cube gained $emit_gain FE (~$emit_rate FE/t over ~100 ticks), above cube unchanged at 0 FE"
 
 echo "== the Wind Generator: altitude, ceiling clamp and blocked sky =="
 WIND=mekanismgenerators:wind_generator
@@ -745,6 +850,152 @@ echo "  wind state at y=315: $wind_high_state"
 ctl tp 0.5 100 3.5 >/dev/null
 ctl wait 10
 
+echo "== the Advanced Solar Generator: nine cells, noon, shade and night =="
+ADVANCED=mekanismgenerators:advanced_solar_generator
+place 20 100 8 "$ADVANCED"
+place 20 100 12 "$ADVANCED"
+ctl command "fill 19 102 11 21 102 13 minecraft:stone" >/dev/null
+ctl command "weather clear" >/dev/null
+ctl command "time set 6000" >/dev/null
+set_energy 20 100 8 0
+set_energy 20 100 12 0
+ctl wait 30
+adv_line=$(info 20 100 8)
+echo "  advanced at noon: $adv_line"
+[ "$(energy_of "$adv_line")" -gt 0 ] || fail "an advanced solar generator at a clear noon stored no FE: $adv_line"
+[ "$(produced_of "$adv_line")" -gt 0 ] || fail "an advanced solar generator at a clear noon produces nothing: $adv_line"
+[ "$(sees_of "$adv_line")" = true ] || fail "the noon advanced generator does not see the sun: $adv_line"
+[ "$(cells_of "$adv_line")" = 9 ] || fail "the noon advanced generator does not read all nine cells seeing the sun: $adv_line"
+want_adv=$(expected_advanced "$(day_of "$adv_line")" "$(peak_of "$adv_line")")
+echo "  jar production for day $(day_of "$adv_line") at average peak $(peak_of "$adv_line"): $want_adv FE/t"
+[ "$want_adv" = 264 ] || fail "the parsed peak/day do not give the jar's plains-noon production (264): day=$(day_of "$adv_line") peak=$(peak_of "$adv_line")"
+[ "$(produced_of "$adv_line")" = "$want_adv" ] \
+    || fail "the noon advanced production is $(produced_of "$adv_line") FE/t, the jar formula says $want_adv: $adv_line"
+adv_state=$(block_state_of 20 100 8)
+echo "  advanced state at noon: $adv_state"
+[ "$(active_of 20 100 8)" = true ] || fail "the producing advanced generator does not read active=true: $adv_state"
+echo "== the roofed advanced twin makes nothing =="
+adv_shade_line=$(info 20 100 12)
+echo "  roofed advanced at noon: $adv_shade_line"
+[ "$(produced_of "$adv_shade_line")" = 0 ] || fail "the roofed advanced generator produced FE under its roof: $adv_shade_line"
+[ "$(sees_of "$adv_shade_line")" = false ] || fail "the roofed advanced generator claims to see the sun: $adv_shade_line"
+[ "$(energy_of "$adv_shade_line")" = 0 ] || fail "the roofed advanced generator stored FE: $adv_shade_line"
+adv_shade_state=$(block_state_of 20 100 12)
+echo "  roofed advanced state: $adv_shade_state"
+[ "$(active_of 20 100 12)" != true ] || fail "the roofed advanced generator reads active=true: $adv_shade_state"
+echo "== night: the exposed advanced generator stops =="
+ctl command "time set 18000" >/dev/null
+ctl wait 10 >/dev/null
+set_energy 20 100 8 0
+ctl wait 30
+adv_night_line=$(info 20 100 8)
+echo "  advanced at night: $adv_night_line"
+[ "$(produced_of "$adv_night_line")" = 0 ] || fail "the advanced generator produced FE at night: $adv_night_line"
+[ "$(sees_of "$adv_night_line")" = false ] || fail "the advanced generator claims to see the sun at night: $adv_night_line"
+[ "$(energy_of "$adv_night_line")" = 0 ] || fail "the advanced generator stored FE at night: $adv_night_line"
+adv_night_state=$(block_state_of 20 100 8)
+echo "  advanced state at night: $adv_night_state"
+[ "$(active_of 20 100 8)" != true ] || fail "the night advanced generator reads active=true: $adv_night_state"
+ctl command "time set 6000" >/dev/null
+ctl wait 20 >/dev/null
+
+echo "== the Advanced Solar Generator emits down and front at the doubled average peak =="
+# Jar rule (this slice): ENERGY_SIDES = {FRONT, BOTTOM} at
+# 2 * trunc(300 * average peak) FE/t per side (TileEntityGenerator.
+# updateMaxOutputRaw doubles the raw average peak). The average peak is
+# parsed from the generator's own info line BEFORE any cube or roof is
+# placed; the expected gain and tolerance are stated up front, before
+# the wait: over ~100 ticks the acceptor must gain emit_rate * 100 FE,
+# accepted within [80%, 130%] (chat latency, as the solar-emit leg). The
+# exact proof is tick-stamped: with the nine cells roofed over at y=102
+# production is 0 at both bracket infos, so the buffer fall between
+# their `t=` ticks must equal emit_rate * dt exactly. A merely
+# production-rate push (264 FE/t) would land near half the window's
+# centre and fail the exact equality.
+adv_emit_line=$(info 20 100 8)
+adv_emit_peak=$(peak_of "$adv_emit_line")
+adv_emit_rate=$(python3 - "$adv_emit_peak" <<'PY'
+import sys
+print(2 * int(300 * float(sys.argv[1])))
+PY
+)
+adv_emit_expected=$((adv_emit_rate * 100))
+adv_emit_low=$((adv_emit_expected * 80 / 100))
+adv_emit_high=$((adv_emit_expected * 130 / 100))
+echo "  advanced before cubes: $adv_emit_line"
+echo "  derived emit rate: 2 * trunc(300 * average peak $adv_emit_peak) = $adv_emit_rate FE/t; expected gain over ~100 ticks = $adv_emit_expected FE, accepted range [$adv_emit_low, $adv_emit_high] (80%-130%)"
+[ "$adv_emit_rate" -gt 0 ] || fail "could not derive a positive emit rate from peak '$adv_emit_peak': $adv_emit_line"
+place 20 99 8 "$CUBE"
+place 20 101 8 "$CUBE"
+ctl command "fill 19 102 7 21 102 9 minecraft:stone" >/dev/null
+set_energy 20 100 8 120000
+adv_loaded=$(info 20 100 8)
+echo "  advanced preloaded, cubes and roof in place: $adv_loaded"
+adv_below0=$(mek_energy_of "$(mek_info 20 99 8)")
+adv_above0=$(mek_energy_of "$(mek_info 20 101 8)")
+echo "  cube below: $adv_below0 FE, cube above: $adv_above0 FE (baselines)"
+ctl wait 100
+adv_below1=$(mek_energy_of "$(mek_info 20 99 8)")
+adv_above1=$(mek_energy_of "$(mek_info 20 101 8)")
+adv_after=$(info 20 100 8)
+adv_gain=$((adv_below1 - adv_below0))
+echo "  cube below: $adv_below0 -> $adv_below1 FE (gain $adv_gain over ~100 ticks, expected ~$adv_emit_expected FE in [$adv_emit_low, $adv_emit_high])"
+echo "  cube above: $adv_above0 -> $adv_above1 FE"
+echo "  advanced after: $adv_after"
+[ "$adv_above0" = 0 ] || fail "the control cube above did not start at 0 FE ($adv_above0)"
+[ "$adv_above1" = 0 ] || fail "the cube above was charged ($adv_above1 FE): the advanced emit sides are not front and bottom only"
+[ "$adv_gain" -ge "$adv_emit_low" ] && [ "$adv_gain" -le "$adv_emit_high" ] \
+    || fail "the cube below gained $adv_gain FE in ~100 ticks, expected ~$adv_emit_expected FE (2 * trunc(300 * average peak $adv_emit_peak) = $adv_emit_rate FE/t) in [$adv_emit_low, $adv_emit_high]: $adv_after"
+adv_b0=$(energy_of "$adv_loaded")
+adv_b1=$(energy_of "$adv_after")
+adv_t0=$(t_of "$adv_loaded")
+adv_t1=$(t_of "$adv_after")
+adv_dt=$((adv_t1 - adv_t0))
+adv_moved=$((adv_b0 - adv_b1))
+adv_exact=$((adv_emit_rate * adv_dt))
+echo "  exact accounting (below): buffer $adv_b0 -> $adv_b1 FE over t=$adv_t0 -> $adv_t1 (${adv_dt} ticks, produced $(produced_of "$adv_loaded") then $(produced_of "$adv_after") FE/t), moved $adv_moved FE = $adv_emit_rate FE/t x $adv_dt ticks = $adv_exact FE"
+[ "$(produced_of "$adv_loaded")" = 0 ] || fail "the preloaded advanced generator produced FE under the cell roof, so the buffer fall is not emission alone: $adv_loaded"
+[ "$(produced_of "$adv_after")" = 0 ] || fail "the advanced generator produced FE during the emit window, so the buffer fall is not emission alone: $adv_after"
+[ "$adv_moved" = "$adv_exact" ] \
+    || fail "the buffer fell $adv_moved FE in $adv_dt ticks, not exactly $adv_emit_rate FE/t x $adv_dt = $adv_exact FE"
+echo "  emit-down proven: below cube gained $adv_gain FE (~$adv_emit_rate FE/t over ~100 ticks), above cube unchanged at 0 FE"
+echo "== the advanced front face emits, the cube below gone =="
+ctl command "setblock 20 99 8 minecraft:stone" >/dev/null
+place 20 100 7 "$CUBE"
+set_energy 20 100 8 120000
+adv_front_loaded=$(info 20 100 8)
+echo "  advanced preloaded for the front leg: $adv_front_loaded"
+adv_front0=$(mek_energy_of "$(mek_info 20 100 7)")
+adv_above0b=$(mek_energy_of "$(mek_info 20 101 8)")
+echo "  cube in front: $adv_front0 FE, cube above: $adv_above0b FE (baselines)"
+ctl wait 100
+adv_front1=$(mek_energy_of "$(mek_info 20 100 7)")
+adv_above1b=$(mek_energy_of "$(mek_info 20 101 8)")
+adv_front_after=$(info 20 100 8)
+adv_front_gain=$((adv_front1 - adv_front0))
+echo "  cube in front: $adv_front0 -> $adv_front1 FE (gain $adv_front_gain over ~100 ticks, expected ~$adv_emit_expected FE in [$adv_emit_low, $adv_emit_high])"
+echo "  cube above: $adv_above0b -> $adv_above1b FE"
+echo "  advanced after the front leg: $adv_front_after"
+[ "$adv_above1b" = 0 ] || fail "the cube above was charged in the front leg ($adv_above1b FE)"
+[ "$adv_front_gain" -ge "$adv_emit_low" ] && [ "$adv_front_gain" -le "$adv_emit_high" ] \
+    || fail "the cube in front gained $adv_front_gain FE in ~100 ticks, expected ~$adv_emit_expected FE in [$adv_emit_low, $adv_emit_high]: $adv_front_after"
+adv_fb0=$(energy_of "$adv_front_loaded")
+adv_fb1=$(energy_of "$adv_front_after")
+adv_ft0=$(t_of "$adv_front_loaded")
+adv_ft1=$(t_of "$adv_front_after")
+adv_fdt=$((adv_ft1 - adv_ft0))
+adv_fmoved=$((adv_fb0 - adv_fb1))
+adv_fexact=$((adv_emit_rate * adv_fdt))
+echo "  exact accounting (front): buffer $adv_fb0 -> $adv_fb1 FE over t=$adv_ft0 -> $adv_ft1 (${adv_fdt} ticks, produced $(produced_of "$adv_front_loaded") then $(produced_of "$adv_front_after") FE/t), moved $adv_fmoved FE = $adv_emit_rate FE/t x $adv_fdt ticks = $adv_fexact FE"
+[ "$(produced_of "$adv_front_loaded")" = 0 ] || fail "the advanced generator produced FE in the front leg, so the buffer fall is not emission alone: $adv_front_loaded"
+[ "$(produced_of "$adv_front_after")" = 0 ] || fail "the advanced generator produced FE during the front window: $adv_front_after"
+[ "$adv_fmoved" = "$adv_fexact" ] \
+    || fail "the buffer fell $adv_fmoved FE in $adv_fdt ticks in the front leg, not exactly $adv_emit_rate FE/t x $adv_fdt = $adv_fexact FE"
+if [ "$SELFTEST" = advanced-solar ]; then
+    fail "SELFTEST=advanced-solar flipped: the cube below gained $adv_gain FE and the cube in front $adv_front_gain FE at $adv_emit_rate FE/t as they should (expected ~$adv_emit_expected FE)"
+fi
+echo "  emit-front proven: front cube gained $adv_front_gain FE (~$adv_emit_rate FE/t over ~100 ticks), above cube unchanged at 0 FE"
+
 echo "== the menu: coal inserted through the block's menu is consumed by the fuel rule =="
 # A fresh third generator, so the only coal it ever sees arrives through its
 # menu. Relaunched --offscreen: click-slot needs a renderer (see the header).
@@ -793,4 +1044,4 @@ if [ "$SELFTEST" = 1 ]; then
     echo "SELFTEST finished without failing (this is a bug in the test)"
     exit 1
 fi
-echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, a pump beside an unfuelled generator fills its lava tank through the fluid capability so the lava rises and the temp climbs above 300.0 K with an empty fuel slot while the same generator without the pump stays at lava 0 and 300.0 K, idle generators read active=false and burning ones (hopper-fed and pump-fed with an empty fuel slot) read active=true in their block state, a comparator beside the pump-fed generator reads its tank fill on the vanilla scale while stone reads 0, coal clicked into a fresh generator through its opened menu is consumed into lava with burning true and active=true, a solar generator at a clear noon produces the jar's exact FE/t with active=true and no fuel while its shaded twin under a roof and itself at night produce 0 inactive, wind generators produce the jar's exact altitude-interpolated FE/t (173 FE/t at y=100 with active=true, 480 FE/t clamped at the y=315 ceiling, 0 inactive under a roof over the +4 cell), and the FE, lava and heat survive a save and relaunch"
+echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, a pump beside an unfuelled generator fills its lava tank through the fluid capability so the lava rises and the temp climbs above 300.0 K with an empty fuel slot while the same generator without the pump stays at lava 0 and 300.0 K, idle generators read active=false and burning ones (hopper-fed and pump-fed with an empty fuel slot) read active=true in their block state, a comparator beside the pump-fed generator reads its tank fill on the vanilla scale while stone reads 0, coal clicked into a fresh generator through its opened menu is consumed into lava with burning true and active=true, a solar generator at a clear noon produces the jar's exact FE/t with active=true and no fuel while its shaded twin under a roof and itself at night produce 0 inactive, wind generators produce the jar's exact altitude-interpolated FE/t (173 FE/t at y=100 with active=true, 480 FE/t clamped at the y=315 ceiling, 0 inactive under a roof over the +4 cell), a preloaded solar generator emits down into a basic energy cube below at the doubled plains peak while the cube above stays at 0, an advanced solar generator at a clear noon produces the jar's exact FE/t averaged over its nine sky cells (264 FE/t in the plains, cells 9/9) with active=true while its roofed twin and itself at night produce 0 inactive, and a preloaded advanced generator emits into a basic energy cube below and in front at the doubled average peak (528 FE/t in the plains) by exact tick-stamped accounting while the cube above stays at 0, and the FE, lava and heat survive a save and relaunch"

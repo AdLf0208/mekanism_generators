@@ -1289,7 +1289,7 @@ What it proves:
 | Family (jar) | State | Where |
 |---|---|---|
 | heat generator (fuel→lava, capacitor, buffer, emission, tank capability, active/comparator/menu) | `tested` | slices 1–4 legs, still green in this run |
-| **solar generator** (sun rule, 96,000 buffer, bottom emit declaration, active) | `tested` | this leg: noon exact 44 FE/t + active, shaded 0, night 0, `SELFTEST=solar` invert |
+| **solar generator** (sun rule, 96,000 buffer, bottom emit declaration, active) | `tested` | this leg: noon exact 44 FE/t + active, shaded 0, night 0, `SELFTEST=solar` invert; **emit-down acceptor leg `tested` in slice 7** |
 | **solar panel item** | `tested` | registered (`ctl give` in probe, `probe-solar9.log`); recipe still blocked (below) |
 | solar recipes (`solar.json`, `solar_panel.json`) | `blocked(no c:ingots/osmium provider; mekanism:energy_tablet and mekanism:alloys/infused are not in the parent port either)` | carried from the jar; the game logs `recipes: invalid ingredient … "#c:ingots/osmium"`; not claimed as craftable |
 | heat recipe | `blocked(no c:ingots/osmium provider)` | unchanged |
@@ -1314,10 +1314,9 @@ behaviours, worked around and recorded above.
 3. **No energy-item slot** (upstream's drain slot), **no comparator** on the
    solar buffer, **no menu** declared for it (there is no fuel slot to show);
    every face still extracts, as with the heat buffer.
-4. **Emit-down is declared and pushed but not separately proven against an
-   acceptor** in this slice (the heat front-face emission leg proves the
-   shared push shape; the solar push differs only in face and rate). A
-   cube-below leg is the natural add-on if a reviewer wants it.
+4. ~~**Emit-down is declared and pushed but not separately proven against an
+   acceptor**~~ — **closed by slice 7** (the cube-below leg below; the heat
+   front-face emission leg proves the shared push shape).
 5. Everything else from §"Deviations and gaps (slice 1)" is unchanged
    (custom screens/models/shapes, side configuration, break-state
    carry-over, the other generators, reactors, turbine).
@@ -1491,19 +1490,352 @@ the tag read.
    (custom screens/models/shapes, side configuration, break-state
    carry-over, the other generators, reactors, turbine).
 
+## Slice 7 — the solar emit-down acceptor leg (evidence only, package unchanged)
+
+Pin **Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. This closes slice 5 gap 4 (above):
+the solar generator's bottom push, declared and coded in slice 5 but never
+proven against an acceptor. It fits the tier as the same machines feature
+(buffer, capability and tick already exist) on the same three-mod launcher
+build. **No product code changed and no version was cut**: the emit side and
+rate were already correct (below), so per the evidence-only ruling this slice
+publishes nothing — 0.2.6 stands byte-identical.
+
+### Emit sides/rates confirmed in code first (file:line)
+
+| Rule | Where |
+|---|---|
+| bottom-only push: target is `[x, y-1, z]`, capability face `Direction::Up` (the target's face toward the generator), offer = `output_offer(room, max_output)`, subtract only what the acceptor took | `src/solar_generator.rs:254` (`emit_down`), `:261` (below cell), `:262` (face), `:267` (offer) |
+| the tick calls it after production with the biome's doubled peak | `src/solar_generator.rs:326` (`emit_down(..., solar_max_output(&environment))`) |
+| doubled peak: `2 * trunc(50 * peak)` | `src/runtime.rs:423` (`solar_max_output`), `:429` (truncation), `:491`–`:503` (`output_offer`/`emit`), unit test `:1141`–`:1152` (plains peak 0.88 ⇒ **88 FE/t**) |
+| buffer declaration: 96,000 FE output-only; `extract_faces` all six at the static 100 FE/t (recorded deviation, slice 5 gap 2 — the push rate above is the peak-derived one) | `src/solar_generator.rs:42`–`:50` (`battery`) |
+
+### Derivation (stated up front in the leg, before the wait)
+
+Parsed from the generator's own info line before any cube is placed:
+`peak 0.880000`, `producing 44 FE/t` ⇒ emit rate `2 * trunc(50 * 0.88)` =
+**88 FE/t**, expected cube-below gain over ~100 ticks **8,800 FE**, accepted
+window **[7,040, 11,440] (80%–130%)** — the heat leg's window shape
+(9,000–15,000 for its 11,200). A merely production-rate push (44 FE/t) would
+land near 4,400 FE and fail. The buffer is **preloaded to 20,000 FE** for two
+measured reasons: noon production is only 44 FE/t, so an unpreloaded
+generator could never fill a cube at 88 FE/t; and the control cube above
+covers the very cell the sky read uses (`src/solar_generator.rs:198` reads
+`pos+1`), so under it the generator reads `producing 0 / sees_sun false`
+while it drains — which makes the buffer fall pure emission and enables the
+exact tick-stamped proof below. A first default run landed at exactly the
+first-draft 115% bound (10,120 FE = 88 × 115 elapsed ticks); the harness was
+revised to the 80%–130% window plus the exact accounting, and re-run
+(`e2e-solaremit-default-first.log` kept).
+
+### The in-game check (quoted from `e2e-solaremit-default2.log`)
+
+```
+  solar before cubes: mekanismgenerators:solar_generator at 8,100,8: 1056/96000 FE, producing 44 FE/t, sees_sun true, peak 0.880000, day 6024, facing north, t=2055
+  derived emit rate: 2 * trunc(50 * peak 0.880000) = 88 FE/t; expected gain over ~100 ticks = 8800 FE, accepted range [7040, 11440] (80%-130%)
+  cube below: 2640 -> 12760 FE (gain 10120 over ~100 ticks, expected ~8800 FE in [7040, 11440])
+  cube above: 0 -> 0 FE
+  solar after: mekanismgenerators:solar_generator at 8,100,8: 7416/96000 FE, producing 0 FE/t, sees_sun false, peak 0.880000, day 6191, facing north, t=2222
+  exact accounting: buffer 19472 -> 7416 FE over t=2085 -> 2222 (137 ticks, produced 0 then 0 FE/t), moved 12056 FE = 88 FE/t x 137 ticks = 12056 FE
+```
+
+What it proves:
+
+- **cube below gains at the doubled peak**: +10,120 FE over the ~100-tick
+  window (chat latency makes the elapsed 115 ticks), inside the stated
+  window and far above the 44 FE/t production-rate counterfactual.
+- **exact rate, no window**: the two solar info lines bracket the window
+  with the buffer and world time of the same ticks; with production 0 at
+  both ends the fall is **12,056 FE = 88 × 137 ticks exactly** — the jar's
+  `2 * trunc(50 * peak)` with the parsed peak, not an approximation.
+- **cube above unchanged**: 0 → 0 FE through the whole window, so the emit
+  side is bottom-only, not radial and not upward.
+- Both cube amounts are parsed `/mekanism info` readouts
+  (`mekanism:basic_energy_cube: 12760/4000000 FE`), never absence of error.
+  Headless parsed assertions only — no screenshot was taken or claimed.
+- Heat, solar (noon/shade/night) and wind legs all stay green in the same
+  run; the control leg still shows the ids unknown on the unmodified game.
+
+Counterfactual (`e2e-solaremit-selftest.log`): `SELFTEST=solar-emit` —
+below cube 2,552 → 12,760 FE (+10,208), exact accounting 12,232 = 88 × 139,
+then `FAIL: SELFTEST=solar-emit flipped: …` + `EXIT:1`, as required.
+
+### Ladder (all through `ports/tools/build-slot.sh`, from inside the port;
+`BUILD_LOCAL=1` scoped to the launcher `build-game.sh` step only, as in
+slice 6 — every other step ran with it unset, and the e2e stayed local by
+the runner's own `--offscreen` rule)
+
+| Step | Result | Evidence |
+|---|---|---|
+| unit tests | **56 passed**, 0 failed, exit 0 | `sdk-solaremit-test.log` |
+| lints | `cargo clippy --all-targets -- -D warnings` exit 0 | `sdk-solaremit-clippy.log` |
+| format | `cargo fmt --check` clean, exit 0 | `sdk-solaremit-fmtcheck.log` |
+| package build | rebuilt `.hmod` **byte-identical** to the delivered 0.2.6 (same SHA-256) | `sdk-solaremit-build.log` |
+| registry check | `0.2.6 (native-mod, format native-1/11cd443…/e59da90…, for 26.3)`, **65,851 B**, exit 0 | `sdk-solaremit-check.log` |
+| fits | `11cd443  made for`, exit 0 | `sdk-solaremit-fits.log` |
+| launcher game | `native-11cd443-69b95a9fa15d` (same tag as slice 6 — sources unchanged, "Up to date (no build needed)"), exit 0 | `build-game-solaremit.log` |
+| in-game | `PASS` + `EXIT:0` | `e2e-solaremit-default2.log` |
+| fail-capable | `SELFTEST=solar-emit` → `FAIL` + `EXIT:1` | `e2e-solaremit-selftest.log` |
+| gates | `check-slice.py` + `check-e2e-logs.py` (both `-e2e` forms stated in the slice report) | this section |
+
+**Package unchanged:** `mekanismgenerators.hmod` **65,851 B**, SHA-256
+`28e9e851aa2a380c1c16d8f52bcbf2e421943f8cb972433cab3d88a601682612` before and
+after (a rebuild produced the same bytes; no version bump, no publish).
+
+### Coverage after this slice
+
+| Family (jar) | State | Where |
+|---|---|---|
+| heat generator (fuel→lava, capacitor, buffer, front emission, tank capability, active/comparator/menu) | `tested` | slices 1–4 legs, still green in this run |
+| solar generator (sun rule, 96,000 buffer, active) | `tested` | slice 5 leg (noon 44 FE/t exact, shade, night), still green in this run |
+| **solar emit-down into an acceptor** (bottom-only, `2 * trunc(50 * peak)`) | `tested` | this leg: cube below +10,120 FE in the stated window, exact 88 × 137 buffer accounting, cube above 0, `SELFTEST=solar-emit` invert |
+| wind generator (altitude, 200,000 buffer, active) | `tested` | slice 6 leg, still green in this run |
+| solar/heat/wind recipes | `blocked(no c:ingots/osmium etc. providers)` | unchanged; carried, not claimed |
+| declared extract rate static 100 FE/t on solar (slice 5 gap 2), no comparator/menu/energy slot on solar or wind, base-temperature biome read | `not ported` / deviation | unchanged |
+| wind front/bottom pushes against an acceptor (slice 6 gap 5) | `not ported` (declared and coded) | unchanged |
+| bio/gas/advanced-solar generators, reactors, turbine, suit modules | `not ported` | §"Deviations and gaps" 11 |
+
+No upstream defect was found in this family: the bottom emit side and the
+doubled-peak rate match the slice-5 jar reading exactly, now proven against
+a real acceptor.
+
+### Gaps after slice 7
+
+1. Slice 5 gaps 1–3 and 5 unchanged (base-temperature biome read, static
+   declared extract rate, no solar comparator/menu/energy slot).
+2. Slice 6 gap 5 unchanged (wind pushes not acceptor-proven — the same leg
+   shape as this slice would close it).
+3. Everything else from §"Deviations and gaps (slice 1)" unchanged (custom
+   screens/models/shapes, break-state carry-over, the other generators,
+   reactors, turbine).
+
+## Slice 8 — the Advanced Solar Generator (version 0.2.7, 2026-12-11)
+
+Pin **Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. This closes slice 7's
+`## Next slice`: the advanced tier in the existing generator shape
+(Part/tick/readout, gap-4 `active`), with its own jar numbers — none
+reused from the basic solar (50 FE/t, 96,000 FE, bottom-only).
+
+### Jar rates first (tag `v1.21.1-10.7.19.85`, jar read by `javap`)
+
+| Upstream | Value | Source |
+|---|---|---|
+| peak generation | **300 FE/t** (`advancedSolarGeneration`) | `GeneratorsConfig` class constant `ldc2_w 300l` (basic solar is `50l`); `TileEntityAdvancedSolarGenerator.getConfiguredMax` |
+| buffer | **200,000 FE** (`storage.advancedSolarGenerator`) | `GeneratorsStorageConfig` class constant `ldc2_w 200000l` |
+| check cells | **9 cells** in the layer two above the block: the centre (`pos.above(2)`) plus 8 around it (offsets `(-1,-1)…(1,1)`), each an `AdvancedSolarCheck` | `TileEntityAdvancedSolarGenerator.recheckSettings` (centre first, then the ring in that order) |
+| sees sun | **more than 4 of the 9 cells** see the sun (per-cell: sky light in the dimension, `getSkyDarken() < 4`, then the fluid/sky read below) | `checkCanSeeSun` (`visible > 4`) |
+| per-cell sun | fluid at the cell empty → `canSeeSky(cell)`; fluid present → `canSeeSky(cell.above)` and the block above is not liquid and its `getLightBlock` is 0; rechecked every 10–30 ticks per cell (random, cached) | `TileEntityAdvancedSolarGenerator$AdvancedSolarCheck.recheckCanSeeSun` |
+| production | `trunc(300 * brightness * average generation multiplier)`, the average over the 9 cells of each cell's multiplier (0 unseen, peak, or peak×0.2 raining in a precipitating biome) | `getProduction` (sum, then `/9`) |
+| emit sides/rate | **front and bottom** at `2 * trunc(300 * average peak)` FE/t | `ENERGY_SIDES = {FRONT, BOTTOM}` (static); `recheckSettings` → `updateMaxOutputRaw(clampToLong(300 * sumPeak / 9))`, doubled by `updateMaxOutputRaw` |
+| active | inherited solar rule: sees sun overall and producing into a non-full buffer | `TileEntitySolarGenerator.onUpdateServer` |
+| recipe | `PAP/PAP/III` over `mekanism:alloys/infused`, `c:ingots/iron`, `mekanismgenerators:solar_generator` | jar `data/mekanismgenerators/recipe/generator/advanced_solar.json` |
+
+Plains (peak 0.88), clear noon: production `trunc(300 * 1.0 * 0.88)` =
+**264 FE/t**, emit `2 * trunc(300 * 0.88)` = **528 FE/t** — the exact
+values the in-game leg asserts below. (In a uniform hot dry biome the
+f32 nine-cell average lands a hair under 0.64 and truncates to 191
+FE/t at noon, not 192; the unit test pins that, checked by f32
+emulation of the jar's sequential sum.)
+
+### Pin surfaces measured first
+
+| Needed read | Pin surface (`LevelRef`) | Verdict |
+|---|---|---|
+| clock / weather / sky darken / dimension sky | `day_time`, `weather`, `is_raining`/`is_thundering`, `get_sky_darken`, `dimension_type().has_skylight` | present (the basic solar set) |
+| per-cell sky + fluid (×9, layer y+2) | `can_see_sky(host, cell)`, `fluid_state(host, cell)` | present — the cells are air cells at y+2, not the block's own cell, so the basic solar's own-cell `can_see_sky` false did not recur |
+| per-cell biome peak (×9) | `biome_at` + `biome_properties` at each cell | present; base temperature, as slice 5 (deviation) |
+| the fluid-above clause's light-block test | none: `surface.json` has no `getLightBlock`/`light_block`/liquid read | `blocked(LevelRef::getLightBlock)` for that clause only — approximated by an empty fluid state at the cell above (recorded below) |
+
+### Change
+
+- `src/runtime.rs`: `ADVANCED_SOLAR_CAPACITY` 200,000,
+  `ADVANCED_SOLAR_GENERATION` 300, `AdvancedSolarCell` /
+  `AdvancedSolarEnvironment` (9 cells), `advanced_cell_generation_multiplier`,
+  `advanced_peak_multiplier` / `advanced_generation_multiplier` (sequential
+  sums in jar order, `/9`), `advanced_seeing_cells`, `advanced_sees_sun`
+  (`> 4`), `advanced_production` (gated on seeing the sun overall),
+  `advanced_max_output`, `AdvancedSolarTick::active`,
+  `AdvancedSolarGenerator` (tick / `output_offer` / `emit` in the solar shape).
+- `src/advanced_solar_generator.rs`: the Part (read the 9 cells → produce
+  → emit front and down → sync `active`), the output-only 200,000 FE
+  buffer declaration (static extract 600 FE/t = 2×300 at average peak 1;
+  the push applies the nine cells' doubled average peak), and the
+  advanced share of `/mekanismgenerators info|energy`. The info line
+  carries `produced`, `sees_sun`, `cells N/9`, average `peak` and `day`
+  so the check recomputes the jar production from the game's own biome
+  average and clock.
+- Content: `advanced_solar_generator` block (barrel template + `active`,
+  as heat/solar/wind), blockstate `facing × open × active` on upstream's
+  carried block model and its own texture (the jar model/texture carried
+  into this namespace, `ports`/`ports_led` already carried), item model
+  + definition, self-drop loot, the jar's recipe, lang keys, creative
+  tab and pickaxe tag entries.
+- `horizon-mod.toml`: 0.2.6 → **0.2.7** (description gains the advanced
+  sentence).
+
+### Red → green
+
+1. **Unit red** (`sdk-advanced-solar-red.log`, exit 101): the seven
+   advanced runtime tests landed without the rule (37 errors:
+   `AdvancedSolarGenerator`/`advanced_production`/… missing).
+2. **Expectation corrected**: the first green-attempt run was 62 passed,
+   1 failed — the hot-dry case read 191 where the draft expected 192
+   (the f32 nine-cell average, above; independent f32 emulation of the
+   jar's sum agrees). The expectation was corrected to the jar's value;
+   no production code changed for it.
+3. **Green**: 66 unit tests (56 + 7 advanced runtime + 3 advanced
+   glue), clippy `-D warnings` exit 0, `fmt --check` clean.
+4. **Green first in game**: default run `PASS` + `EXIT:0`
+   (`e2e-advanced-solar-default.log`); `SELFTEST=advanced-solar` fails
+   as required after both emit legs (`e2e-advanced-solar-selftest.log`,
+   `FAIL … EXIT:1`). All heat legs (fuel→112 FE/t, front emission, pump
+   tank, active/comparator/menu, persistence), solar legs (noon 44,
+   shade, night, emit-down 88×137) and wind legs (173/480, roofed twin)
+   stay green in the same run.
+
+### Ladder (all through `ports/tools/build-slot.sh`, from inside the port
+unless noted; `BUILD_LOCAL=1` scoped to the launcher `build-game.sh`
+step only, as in slices 6–7 — every other step ran with it unset, and
+the e2e stayed local by the runner's own `--offscreen` rule)
+
+| Step | Result | Evidence |
+|---|---|---|
+| unit red | exit 101, 37 errors | `sdk-advanced-solar-red.log` |
+| unit tests | **66 passed**, 0 failed, exit 0 | `sdk-advanced-solar-test.log` |
+| lints | `cargo clippy --all-targets -- -D warnings` exit 0 | `sdk-advanced-solar-clippy.log` |
+| format | `cargo fmt --check` clean, exit 0 | `sdk-advanced-solar-fmtcheck.log` |
+| build ×2 + cmp | byte-identical (`cmp` exit 0) | `sdk-advanced-solar-build.log`, `sdk-advanced-solar-build2.log` |
+| registry check | `0.2.7 (native-mod, format native-1/11cd443…/e59da90…, for 26.3)`, **83,996 B**, exit 0 | `sdk-advanced-solar-check.log` |
+| fits | `11cd443  made for`, exit 0 | `sdk-advanced-solar-fits.log` |
+| launcher game | `native-11cd443-379844af0193` (mekanism + mekanismgenerators 0.2.7 + rangedpumps), exit 0 (`BUILD_LOCAL=1`, scoped) | `mekanismgenerators-e2e/build-game-advanced-solar.log` |
+| in-game | `PASS` + `EXIT:0` | `mekanismgenerators-e2e/e2e-advanced-solar-default.log` |
+| fail-capable | `SELFTEST=advanced-solar` → `FAIL` + `EXIT:1` | `mekanismgenerators-e2e/e2e-advanced-solar-selftest.log` |
+
+**Package:** `mekanismgenerators.hmod` **83,996 B**, SHA-256
+`9e99ddfc9997c0c83d8cc1078268dc07f1d7eef95016b5a40e5f5735e1e77b61`
+(a copy with its hash is in `ports/_shared/evidence/mekanismgenerators/`).
+Changed from 0.2.6 (`28e9e851…`): the advanced block, its content, its
+tick and the version.
+
+### The in-game check (quoted from `e2e-advanced-solar-default.log`)
+
+```
+  advanced at noon: mekanismgenerators:advanced_solar_generator at 20,100,8: 11088/200000 FE, producing 264 FE/t, sees_sun true, cells 9/9, peak 0.880000, day 6043, facing north, t=2512
+  jar production for day 6043 at average peak 0.880000: 264 FE/t
+  advanced state at noon: mekanismgenerators:advanced_solar_generator[active=true,facing=north,open=false]
+  roofed advanced at noon: mekanismgenerators:advanced_solar_generator at 20,100,12: 0/200000 FE, producing 0 FE/t, sees_sun false, cells 0/9, peak 0.880000, day 6441, facing north, t=2522
+  advanced at night: mekanismgenerators:advanced_solar_generator at 20,100,8: 0/200000 FE, producing 0 FE/t, sees_sun false, cells 0/9, peak 0.880000, day 18001, facing north, t=2580
+  derived emit rate: 2 * trunc(300 * average peak 0.880000) = 528 FE/t; expected gain over ~100 ticks = 52800 FE, accepted range [42240, 68640] (80%-130%)
+  cube below: 15312 -> 76032 FE (gain 60720 over ~100 ticks, expected ~52800 FE in [42240, 68640])
+  cube above: 0 -> 0 FE
+  exact accounting (below): buffer 116832 -> 44496 FE over t=2640 -> 2777 (137 ticks, produced 0 then 0 FE/t), moved 72336 FE = 528 FE/t x 137 ticks = 72336 FE
+  cube in front: 11088 -> 72336 FE (gain 61248 over ~100 ticks, expected ~52800 FE in [42240, 68640])
+  cube above: 0 -> 0 FE
+  exact accounting (front): buffer 116832 -> 43968 FE over t=2798 -> 2936 (138 ticks, produced 0 then 0 FE/t), moved 72864 FE = 528 FE/t x 138 ticks = 72864 FE
+```
+
+What it proves:
+
+- **day/clear, no fuel**: `producing 264 FE/t` — recomputed in the
+  harness from the parsed `day 6043` and average `peak 0.880000`
+  through the jar formula (`trunc(300 × brightness × peak)`), not
+  merely `> 0` — with `cells 9/9`, `sees_sun true`, the buffer charging
+  (11,088 FE), and `active=true` parsed from `ctl block`.
+- **roofed twin**: a stone layer over all nine of its y+2 cells reads
+  `producing 0`, `sees_sun false`, `cells 0/9`, 0 FE, `active=false`
+  at the same noon.
+- **night**: after `time set 18000`, `producing 0` / `cells 0/9` /
+  `active=false` with the buffer emptied first.
+- **emit-down**: with the buffer preloaded to 120,000 FE and the nine
+  cells roofed (production 0 at both bracket infos), the cube below
+  gained 60,720 FE in the stated window and the buffer fall is
+  **72,336 FE = 528 × 137 ticks exactly** (`t=2640 → 2777`) — the jar's
+  `2 * trunc(300 * average peak)` with the parsed average peak.
+- **emit-front**: the same exact proof on the `facing` (north) side —
+  **72,864 FE = 528 × 138 ticks exactly** — with the cube below removed,
+  while the cube above stayed at 0 FE in both legs.
+- The control leg (unmodified game) asserts the advanced id is unknown
+  there, and every heat, solar and wind leg stays green in the same
+  run. Headless parsed assertions only — no screenshot was taken or
+  claimed.
+
+Counterfactual (`e2e-advanced-solar-selftest.log`):
+`SELFTEST=advanced-solar` — both emit legs pass their exact proofs
+(below cube +60,720 FE, front cube +60,720 FE), then
+`FAIL: SELFTEST=advanced-solar flipped: …` + `EXIT:1`, as required.
+
+### Coverage after this slice
+
+| Family (jar) | State | Where |
+|---|---|---|
+| heat generator (fuel→lava, capacitor, buffer, front emission, tank capability, active/comparator/menu) | `tested` | slices 1–4 legs, still green in this run |
+| solar generator (sun rule, 96,000 buffer, bottom emit, active) | `tested` | slices 5+7 legs, still green in this run |
+| wind generator (altitude, 200,000 buffer, active) | `tested` | slice 6 leg, still green in this run |
+| **advanced solar generator** (9-cell average, 300 peak, 200,000 buffer, front+bottom emit, active) | `tested` | this leg: noon exact 264 FE/t + cells 9/9 + active, roofed twin 0, night 0, below exact 528×137 and front exact 528×138, cube above 0, `SELFTEST=advanced-solar` invert |
+| advanced recipe (`advanced_solar.json`) | `blocked(no mekanism:alloys/infused or c:ingots/iron provider in this build)` | carried from the jar; not claimed as craftable |
+| heat/solar/wind recipes | `blocked(no c:ingots/osmium etc. providers)` | unchanged |
+| custom GUI screens, `active` model/light/particles, custom shapes, side configuration, comparator/menu/energy-drain slot on solar/wind/advanced, bounding two-block shape of the advanced | `not ported` | gaps below |
+| bio/gas generators, reactors, turbine, suit modules | `not ported` | §"Deviations and gaps" 11 |
+
+No upstream defect was found in this family: the nine-cell average,
+the >4 seeing threshold, the front+bottom sides and the doubled
+average-peak rate all match the tag read. The missing light-block read
+and the absent per-cell recheck caching are pin limits (below), not
+upstream defects.
+
+### Gaps after slice 8
+
+1. **The fluid-above clause is approximated**:
+   `blocked(LevelRef::getLightBlock)` — the pin has no read of a
+   block's light opacity (`getLightBlock`), so when a check cell holds
+   fluid the port asks for open sky and an empty fluid state at the
+   cell above instead of upstream's `!liquid && getLightBlock <= 0`
+   test on the block above. A transparent solid above a flooded cell
+   would read differently; the arena cells are air, where the jar's
+   first branch applies verbatim.
+2. **The per-cell 10–30 tick recheck cache is not reproduced**:
+   upstream `AdvancedSolarCheck` re-reads `canSeeSun` only every
+   random 10–30 ticks per cell; this port recomputes every tick. The
+   settled values are identical (the wind slice's 20-tick note, same
+   shape); only a sky/fluid change inside a cache window reads sooner.
+3. **Declared extract rate is static** (600 FE/t), as slice 5 gap 2:
+   a cable pulling through the capability sees that rate in every
+   biome, while the generator's own pushes use the doubled average
+   peak (528 FE/t in the plains).
+4. **Emit is offered per side** (front, then bottom, each up to the
+   doubled average peak — the wind generator's coded shape). The two
+   legs here prove each side alone at exactly that rate; with
+   acceptors on both sides at once the combined drain could reach
+   twice the rate where upstream's shared `CableUtils.emit` pool is
+   not distinguished by these legs.
+5. **No energy drain slot** (upstream's `EnergyInventorySlot`), **no
+   comparator or menu** on the advanced generator; every face still
+   extracts, as with heat/solar/wind.
+6. **Shape**: upstream's model spans beyond one block (the jar model
+   is carried, so it renders tall), but the collision/selection shape
+   is the barrel template's full cube and there is no bounding second
+   block (`IBoundingBlock`); the biome temperature is the base value,
+   as slice 5 gap 1.
+7. Everything else from §"Deviations and gaps (slice 1)" is unchanged
+   (custom screens/models/shapes, break-state carry-over, the other
+   generators, reactors, turbine).
+
 ## Next slice
 
-The next family is the **solar emit-down acceptor leg** (slice 5 gap 4):
-the solar generator's bottom push is declared and coded but never proven
-against an acceptor. It fits the tier as the same machines feature (the
-buffer, its capability and its tick already exist) on the same three-mod
-launcher build: place a `mekanism:basic_energy_cube` below the noon solar
-generator at (8,100,8) and a control cube above it, drain the generator,
-and assert the parsed cube-below gain over ~100 ticks matches the
-doubled plains peak (88 FE/t, ~8,800 FE) while the cube above stays at
-its starting FE — with `SELFTEST=solar-emit` inverting the gain
-expectation. Behind it: the advanced solar generator, and the
-heat-generator remainder (custom screen, `active` model/light,
-break-state carry-over).
+The **heat-generator remainder** (slice 4's gaps, noted behind this
+slice in slice 7's `## Next slice`): the custom GUI screen drawing the
+lava gauge and energy slot, the `active` model/light 13/particles/sound,
+and break-state carry-over — breaking a charged generator drops an item
+that carries its FE/lava/heat and restores them on placement. It fits
+the tier as the same machines feature (Parts, menu and capability
+exist; the screen and the drop/place carry-over are the missing
+halves) on the same three-mod launcher build. The in-game assertion:
+fuel a heat generator to a known buffer/lava, break it, and assert the
+dropped/placed item reads back the same energy/lava through the parsed
+`/mekanismgenerators info` line (with the GUI leg asserting the opened
+screen's slots/gauge state through `ctl screen`), with a
+`SELFTEST=heat-remainder` inverting the restore. Behind it: the bio
+and gas-burning generators.
 
 Skills: superpowers/using-superpowers,brainstorming,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices

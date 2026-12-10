@@ -666,6 +666,213 @@ impl WindGenerator {
     }
 }
 
+/// The Advanced Solar Generator's FE buffer capacity
+/// (`storage.advancedSolarGenerator`, 200,000 FE in
+/// `GeneratorsStorageConfig`: class constant `ldc2_w 200000l`).
+pub const ADVANCED_SOLAR_CAPACITY: i32 = 200_000;
+
+/// The Advanced Solar Generator's peak generation
+/// (`advancedSolarGeneration`, 300 FE/t in `GeneratorsConfig`: class
+/// constant `ldc2_w 300l`; the basic solar's is 50).
+pub const ADVANCED_SOLAR_GENERATION: i32 = 300;
+
+/// The number of sky-check cells the advanced generator averages: the
+/// centre cell two above the block plus the eight around it in the same
+/// layer (`TileEntityAdvancedSolarGenerator`, nine `SolarCheck`s).
+pub const ADVANCED_SOLAR_CELLS: usize = 9;
+
+/// One of the advanced generator's nine sky checks: its biome peak
+/// multiplier, whether its cell sees the sun, and the generation
+/// multiplier that follows (`SolarCheck.getGenerationMultiplier`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdvancedSolarCell {
+    /// The cell biome's peak multiplier (`SolarCheck.getPeakMultiplier`).
+    pub peak: f32,
+    /// Whether this cell sees the sun (`AdvancedSolarCheck.canSeeSun`).
+    pub can_see_sun: bool,
+    /// This cell's generation multiplier: 0 unseen, a fifth of the peak
+    /// while raining in a precipitating biome, else the peak.
+    pub generation_multiplier: f32,
+}
+
+/// What the world offers an advanced solar generator one tick: the
+/// level-wide clock and weather plus its nine check cells, centre first
+/// then the ring in upstream's order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdvancedSolarEnvironment {
+    /// The overworld clock in ticks (`Level.getDayTime`).
+    pub day_time: i64,
+    /// The rain level, 0 to 1.
+    pub rain_level: f32,
+    /// The thunder level, 0 to 1.
+    pub thunder_level: f32,
+    /// The nine cells: `[centre, (-1,-1), (-1,0), (-1,1), (0,-1), (0,1),
+    /// (1,-1), (1,0), (1,1)]` in the layer two above the block.
+    pub cells: [AdvancedSolarCell; ADVANCED_SOLAR_CELLS],
+}
+
+/// `SolarCheck.getGenerationMultiplier` for one advanced cell: nothing
+/// without the sun, a fifth of the peak while it rains or thunders in a
+/// biome that can precipitate, else the peak.
+#[must_use]
+pub fn advanced_cell_generation_multiplier(
+    peak: f32,
+    can_see_sun: bool,
+    has_precipitation: bool,
+    raining: bool,
+    thundering: bool,
+) -> f32 {
+    if !can_see_sun {
+        0.0
+    } else if has_precipitation && (raining || thundering) {
+        peak * 0.2
+    } else {
+        peak
+    }
+}
+
+/// The average peak multiplier over the nine cells, summed in upstream's
+/// order (centre, then the ring) and divided by nine: the value
+/// `recheckSettings` feeds `updateMaxOutputRaw`.
+#[must_use]
+pub fn advanced_peak_multiplier(environment: &AdvancedSolarEnvironment) -> f32 {
+    let mut sum = environment.cells[0].peak;
+    for cell in &environment.cells[1..] {
+        sum += cell.peak;
+    }
+    sum / ADVANCED_SOLAR_CELLS as f32
+}
+
+/// The average generation multiplier over the nine cells, summed in
+/// upstream's order: `getProduction`'s multiplier before brightness.
+#[must_use]
+pub fn advanced_generation_multiplier(environment: &AdvancedSolarEnvironment) -> f32 {
+    let mut sum = environment.cells[0].generation_multiplier;
+    for cell in &environment.cells[1..] {
+        sum += cell.generation_multiplier;
+    }
+    sum / ADVANCED_SOLAR_CELLS as f32
+}
+
+/// How many of the nine cells see the sun this tick.
+#[must_use]
+pub fn advanced_seeing_cells(environment: &AdvancedSolarEnvironment) -> usize {
+    environment
+        .cells
+        .iter()
+        .filter(|cell| cell.can_see_sun)
+        .count()
+}
+
+/// `TileEntityAdvancedSolarGenerator.checkCanSeeSun`: the generator sees
+/// the sun only when more than four of its nine cells do.
+#[must_use]
+pub fn advanced_sees_sun(environment: &AdvancedSolarEnvironment) -> bool {
+    advanced_seeing_cells(environment) > 4
+}
+
+/// `TileEntityAdvancedSolarGenerator.getProduction` as gated by
+/// `onUpdateServer`: nothing unless the generator sees the sun overall,
+/// else `clampToLong(300 * brightness * average generation multiplier)`
+/// in f32, truncated as `MathUtils.clampToLong` casts.
+#[must_use]
+pub fn advanced_production(environment: &AdvancedSolarEnvironment) -> i32 {
+    if !advanced_sees_sun(environment) {
+        return 0;
+    }
+    let produced = ADVANCED_SOLAR_GENERATION as f32
+        * sun_brightness(
+            environment.day_time,
+            environment.rain_level,
+            environment.thunder_level,
+        )
+        * advanced_generation_multiplier(environment);
+    produced as i32
+}
+
+/// `TileEntityGenerator.getMaxOutput` for an advanced solar generator:
+/// `updateMaxOutputRaw(clampToLong(300 * average peak))` doubles the raw
+/// average peak, so 2 x `trunc(300 * average peak)` FE/t.
+#[must_use]
+pub fn advanced_max_output(environment: &AdvancedSolarEnvironment) -> i32 {
+    let raw = (ADVANCED_SOLAR_GENERATION as f32 * advanced_peak_multiplier(environment)) as i32;
+    raw.max(0) * 2
+}
+
+/// What one advanced solar tick did: the FE that reached the buffer and
+/// whether the generator saw the sun overall.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdvancedSolarTick {
+    /// FE added to the buffer this tick (upstream's production rate).
+    pub produced: i32,
+    /// Whether more than four cells saw the sun this tick.
+    pub sees_sun: bool,
+}
+
+impl AdvancedSolarTick {
+    /// Whether this tick makes the generator the `active` block: it saw
+    /// the sun and produced FE into a buffer with room (`setActive` in
+    /// `TileEntitySolarGenerator.onUpdateServer`, which the advanced
+    /// generator inherits). A full buffer reads inactive.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.sees_sun && self.produced > 0
+    }
+}
+
+/// An Advanced Solar Generator: its FE buffer. It has no fuel, no tank
+/// and no heat, like the basic solar generator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdvancedSolarGenerator {
+    /// Stored FE, the int `energy` in the block entity's saved compound.
+    pub energy: i32,
+}
+
+impl AdvancedSolarGenerator {
+    /// A generator with an empty buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { energy: 0 }
+    }
+
+    /// A generator read back from a saved compound, clamped to the buffer.
+    #[must_use]
+    pub fn from_saved(energy: i32) -> Self {
+        Self {
+            energy: energy.clamp(0, ADVANCED_SOLAR_CAPACITY),
+        }
+    }
+
+    /// One server tick: when the nine cells see the sun overall and the
+    /// buffer has room, the advanced production reaches the buffer; at
+    /// night or under a roof nothing is made and it is inactive.
+    pub fn tick(&mut self, environment: AdvancedSolarEnvironment) -> AdvancedSolarTick {
+        let sees_sun = advanced_sees_sun(&environment);
+        let room = ADVANCED_SOLAR_CAPACITY - self.energy;
+        let produced = if sees_sun {
+            advanced_production(&environment).min(room).max(0)
+        } else {
+            0
+        };
+        self.energy += produced;
+        AdvancedSolarTick { produced, sees_sun }
+    }
+
+    /// What one emitting side is offered this tick: the buffer, capped
+    /// by the output rate and by the room the acceptor has.
+    #[must_use]
+    pub fn output_offer(&self, room: i32, max_output: i32) -> i32 {
+        self.energy.min(max_output.max(0)).min(room.max(0)).max(0)
+    }
+
+    /// Take the FE the acceptor accepted out of the buffer.
+    pub fn emit(&mut self, accepted: i32) -> i32 {
+        let moved = accepted.clamp(0, self.energy.max(0));
+        self.energy -= moved;
+        moved
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1270,5 +1477,169 @@ mod tests {
             "the tank is lava-only"
         );
         assert_eq!(lava_in(LAVA_FLUID, -4), 0, "a negative amount is none");
+    }
+
+    /// One advanced-solar check cell in the plains (peak 0.88), seeing or not.
+    fn adv_plains_cell(can_see_sun: bool) -> AdvancedSolarCell {
+        let peak = solar_peak_multiplier(0.8, 0.4, true);
+        AdvancedSolarCell {
+            peak,
+            can_see_sun,
+            generation_multiplier: advanced_cell_generation_multiplier(
+                peak,
+                can_see_sun,
+                true,
+                false,
+                false,
+            ),
+        }
+    }
+
+    /// A clear-noon plains environment whose nine cells see the sun as given.
+    fn advanced_noon(seeing: [bool; 9]) -> AdvancedSolarEnvironment {
+        AdvancedSolarEnvironment {
+            day_time: 6_000,
+            rain_level: 0.0,
+            thunder_level: 0.0,
+            cells: seeing.map(adv_plains_cell),
+        }
+    }
+
+    #[test]
+    fn an_advanced_clear_noon_in_the_plains_makes_264_fe_a_tick() {
+        // Jar: trunc(300 * brightness * average generation multiplier);
+        // brightness at clear noon is 1.0 and every one of the nine cells
+        // averages the plains peak 0.88, so trunc(300 * 0.88) = 264 FE/t.
+        let environment = advanced_noon([true; 9]);
+        assert_eq!(advanced_production(&environment), 264);
+        assert!(advanced_sees_sun(&environment));
+        assert_eq!(advanced_seeing_cells(&environment), 9);
+        assert!(
+            (advanced_peak_multiplier(&environment) - 0.88).abs() < 1e-6,
+            "the average peak is the plains peak: {}",
+            advanced_peak_multiplier(&environment)
+        );
+        let mut generator = AdvancedSolarGenerator::new();
+        let tick = generator.tick(environment);
+        assert_eq!(tick.produced, 264);
+        assert!(tick.active(), "producing in the sun is the active state");
+        assert_eq!(generator.energy, 264);
+    }
+
+    #[test]
+    fn advanced_solar_needs_more_than_four_cells_seeing_the_sun() {
+        // checkCanSeeSun counts the nine cells: the generator sees the sun
+        // only when the count is greater than four.
+        let four = advanced_noon([true, true, true, true, false, false, false, false, false]);
+        assert!(!advanced_sees_sun(&four), "four of nine is not enough");
+        assert_eq!(
+            advanced_production(&four),
+            0,
+            "production is gated on seeing the sun overall"
+        );
+        let mut generator = AdvancedSolarGenerator::new();
+        let tick = generator.tick(four);
+        assert_eq!(tick.produced, 0);
+        assert!(!tick.active());
+
+        let five = advanced_noon([true, true, true, true, true, false, false, false, false]);
+        assert!(advanced_sees_sun(&five), "five of nine sees the sun");
+        // trunc(300 * (5 * 0.88 / 9)) = trunc(146.66...) = 146 FE/t.
+        assert_eq!(advanced_production(&five), 146);
+    }
+
+    #[test]
+    fn a_fully_shaded_advanced_generator_makes_nothing() {
+        let shaded = advanced_noon([false; 9]);
+        assert_eq!(advanced_production(&shaded), 0, "a roof blocks every cell");
+        let mut generator = AdvancedSolarGenerator::new();
+        let tick = generator.tick(shaded);
+        assert_eq!(tick.produced, 0);
+        assert!(!tick.sees_sun);
+        assert!(!tick.active());
+    }
+
+    #[test]
+    fn advanced_rain_cuts_each_cells_multiplier_to_a_fifth() {
+        assert_eq!(
+            advanced_cell_generation_multiplier(0.88, true, true, true, false),
+            0.88 * 0.2,
+            "precipitating biome while raining: a fifth of the peak"
+        );
+        assert_eq!(
+            advanced_cell_generation_multiplier(0.88, true, false, true, false),
+            0.88,
+            "a biome that cannot precipitate keeps its peak"
+        );
+        assert_eq!(
+            advanced_cell_generation_multiplier(0.88, false, true, false, false),
+            0.0,
+            "a cell that cannot see the sun generates nothing"
+        );
+        let peak = solar_peak_multiplier(0.8, 0.4, true);
+        let cell = AdvancedSolarCell {
+            peak,
+            can_see_sun: true,
+            generation_multiplier: advanced_cell_generation_multiplier(
+                peak, true, true, true, false,
+            ),
+        };
+        let rainy = AdvancedSolarEnvironment {
+            day_time: 6_000,
+            rain_level: 1.0,
+            thunder_level: 0.0,
+            cells: [cell; 9],
+        };
+        // Brightness at full rain 0.75; trunc(300 * 0.75 * 0.176) = 39 FE/t.
+        assert_eq!(advanced_production(&rainy), 39);
+    }
+
+    #[test]
+    fn a_hot_dry_biome_peaks_lower_for_advanced_solar() {
+        let peak = solar_peak_multiplier(2.0, 0.0, false);
+        let cell = AdvancedSolarCell {
+            peak,
+            can_see_sun: true,
+            generation_multiplier: advanced_cell_generation_multiplier(
+                peak, true, false, false, false,
+            ),
+        };
+        let desert = AdvancedSolarEnvironment {
+            day_time: 6_000,
+            rain_level: 0.0,
+            thunder_level: 0.0,
+            cells: [cell; 9],
+        };
+        // Peak 1 + 0.3*(0.8-2.0) = 0.64 per cell; averaging nine copies
+        // in f32 lands a hair under 0.64, so the jar's sequential sum
+        // truncates to 191 FE/t, not 192 (checked by f32 emulation).
+        assert_eq!(advanced_production(&desert), 191);
+    }
+
+    #[test]
+    fn a_full_advanced_buffer_makes_nothing_and_is_inactive() {
+        let mut generator = AdvancedSolarGenerator::from_saved(ADVANCED_SOLAR_CAPACITY);
+        let tick = generator.tick(advanced_noon([true; 9]));
+        assert_eq!(tick.produced, 0, "no room, no production");
+        assert!(!tick.active());
+        assert_eq!(generator.energy, ADVANCED_SOLAR_CAPACITY);
+        let mut almost = AdvancedSolarGenerator::from_saved(ADVANCED_SOLAR_CAPACITY - 10);
+        let tick = almost.tick(advanced_noon([true; 9]));
+        assert_eq!(tick.produced, 10, "production clamps to the buffer space");
+        assert_eq!(almost.energy, ADVANCED_SOLAR_CAPACITY);
+    }
+
+    #[test]
+    fn the_advanced_max_output_is_twice_the_average_peak_production() {
+        // updateMaxOutputRaw(clampToLong(300 * average peak)) doubles it:
+        // trunc(300 * 0.88) = 264, doubled is 528 FE/t in the plains.
+        assert_eq!(advanced_max_output(&advanced_noon([true; 9])), 528);
+        let mut generator = AdvancedSolarGenerator::from_saved(1_000);
+        assert_eq!(
+            generator.emit(generator.output_offer(i32::MAX, 528)),
+            528,
+            "the emit cap is the doubled average peak"
+        );
+        assert_eq!(generator.energy, 472);
     }
 }

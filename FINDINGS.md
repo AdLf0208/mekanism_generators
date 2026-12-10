@@ -106,6 +106,37 @@ tag:
 - Recipe ` O / OAO / ECE` over `c:ingots/osmium`, `mekanism:alloys/infused`,
   `c:circuits/basic`, `mekanism:energy_tablet` (jar `recipe/generator/wind.json`).
 
+## Advanced Solar Generator (slice 8 addendum, 2026-12-11)
+
+Read from the jar (`TileEntityAdvancedSolarGenerator` and its
+`AdvancedSolarCheck`, `TileEntitySolarGenerator`/`TileEntityGenerator`,
+`GeneratorsConfig` / `GeneratorsStorageConfig` class constants,
+`blockstates/advanced_solar_generator.json`,
+`models/block/advanced_solar_generator.json`,
+`recipe/generator/advanced_solar.json`) at the same tag:
+
+- `advancedSolarGeneration` **300 FE/t** peak;
+  `storage.advancedSolarGenerator` **200,000 FE** (basic solar: 50 /
+  96,000 — none reused).
+- Nine sky checks: the centre cell at `pos.above(2)` plus eight around
+  it in that layer. The generator sees the sun when **more than 4** of
+  the 9 cells see it. Per cell (`AdvancedSolarCheck`): sky light in
+  the dimension and `getSkyDarken() < 4`, then empty fluid at the cell
+  → `canSeeSky(cell)`; fluid at the cell → `canSeeSky(cell.above)`
+  with the block above not liquid and `getLightBlock == 0`. Each cell
+  rechecks only every random 10–30 ticks (cached).
+- Production `trunc(300 × brightness × average generation multiplier)`
+  over the 9 cells (each 0 unseen, its biome peak, or peak×0.2 while
+  raining/thundering in a precipitating biome); emit from **front and
+  bottom** at `2 × trunc(300 × average peak)` (`ENERGY_SIDES`,
+  `updateMaxOutputRaw`); `active` inherits the solar rule (seeing the
+  sun and producing into a non-full buffer). Plains clear noon:
+  **264 FE/t** producing, **528 FE/t** emit.
+- The jar block model/texture are carried; the model spans beyond one
+  block (the Java block is a bounding block). Recipe `PAP/PAP/III`
+  over `mekanism:alloys/infused`, `c:ingots/iron`,
+  `mekanismgenerators:solar_generator`.
+
 ## Where the rewrite differs
 
 Recorded in full in `../mekanismgenerators/notes.md`; the source-level ones are:

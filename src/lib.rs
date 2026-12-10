@@ -18,6 +18,7 @@ use mod_api::{
     RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent, ServerHost, Text,
 };
 
+mod advanced_solar_generator;
 mod heat_generator;
 mod solar_generator;
 mod wind_generator;
@@ -92,6 +93,15 @@ impl Hooks for Mod {
         {
             context.refuse(&error.to_string());
         }
+        let advanced_solar = registrar.block_key(advanced_solar_generator::GENERATOR);
+        registrar.block_energy(&advanced_solar, advanced_solar_generator::battery());
+        let advanced_kind = advanced_solar_generator::declare(registrar);
+        if let Err(error) = registrar.block_entity_part(
+            &advanced_kind,
+            advanced_solar_generator::AdvancedSolarGeneratorPart,
+        ) {
+            context.refuse(&error.to_string());
+        }
     }
 
     /// `/mekanismgenerators info|energy`: the harness controls the in-game check
@@ -133,6 +143,7 @@ impl Hooks for Mod {
                 }
                 heat_generator::info_line(host, *pos)
                     .or_else(|| solar_generator::info_line(host, *pos))
+                    .or_else(|| advanced_solar_generator::info_line(host, *pos))
                     .or_else(|| wind_generator::info_line(host, *pos))
                     .unwrap_or_else(|| "No block entity there.".to_owned())
             }
@@ -143,6 +154,7 @@ impl Hooks for Mod {
                 };
                 match heat_generator::set_energy(host, *pos, *amount)
                     .or_else(|| solar_generator::set_energy(host, *pos, *amount))
+                    .or_else(|| advanced_solar_generator::set_energy(host, *pos, *amount))
                     .or_else(|| wind_generator::set_energy(host, *pos, *amount))
                 {
                     Some(after) => format!("Energy set to {after} FE."),

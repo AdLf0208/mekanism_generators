@@ -1322,22 +1322,188 @@ behaviours, worked around and recorded above.
    (custom screens/models/shapes, side configuration, break-state
    carry-over, the other generators, reactors, turbine).
 
+## Slice 6 — the Wind Generator (version 0.2.6, 2026-12-10)
+
+Pin **Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. This closes "Next slices" 2's
+wind item (slice 5's `## Next slice`): the same generator shape with an
+altitude rule instead of a fuel or sun rule.
+
+### Jar rates first (tag `v1.21.1-10.7.19.85`, jar
+`MekanismGenerators-1.21.1-10.7.19.85.jar`, read by `javap`)
+
+| Upstream | Value | Source |
+|---|---|---|
+| min / max generation | **60 / 480 FE/t** (`windGenerationMin/Max`) | `GeneratorsConfig` class constants `ldc2_w 60l` / `ldc2_w 480l` |
+| min Y | **24** (`windGenerationMinY` default) | `GeneratorsConfig` `bipush 24`, range `MIN_Y..MAX_Y-1` |
+| max Y | `DimensionType.MAX_Y` (`windGenerationMaxY` default) | `GeneratorsConfig` `getstatic DimensionType.MAX_Y` |
+| buffer | **200,000 FE** (`storage.windGenerator`) | `GeneratorsStorageConfig` class constant `ldc2_w 200000l` |
+| multiplier | 0 unless `getFluidState(pos.above(4)).isEmpty()` and `canSeeSky(pos.above(4))`; effective minY `max(24, getMinBuildHeight())`, effective maxY `min(getMaxBuildHeight(), minBuild + logicalHeight) - 1`, the +4 Y clamped between them; `interp = 60 + (480-60)/(maxY-minY) * (y-minY)` in f64 | `TileEntityWindGenerator.getMultiplier` |
+| production | `trunc(60 * multiplier)` = trunc of the interpolation (`clampToLong`) | `getCurrentGeneration` |
+| refresh / active | multiplier and `active` refresh every 20 ticks (`ticker % 20`): `canFunction && multiplier != 0` | `onUpdateServer` |
+| blacklist | dimension type in the `mekanism:no_wind` tag produces nothing, inactive | `setLevel` (`isBlacklistDimension`) |
+| emit | **front and bottom** at `2 * windGenerationMax` = **960 FE/t** | `ENERGY_SIDES = {FRONT, BOTTOM}`; `TileEntityGenerator.updateMaxOutputRaw` doubles the constructor supplier |
+| recipe | ` O / OAO / ECE` over `c:ingots/osmium`, `mekanism:alloys/infused`, `c:circuits/basic`, `mekanism:energy_tablet` | jar `data/mekanismgenerators/recipe/generator/wind.json` |
+
+Overworld clamps: effective minY 24, effective maxY
+`min(320, -64+384) - 1 = 319`. So y=100 (above 104) gives
+`trunc(60 + 420/295 * 80)` = **173 FE/t** and y=315 (above 319) gives the
+**480 FE/t** maximum — the exact values the leg asserts.
+
+### Pin surfaces measured first (all present — nothing blocked)
+
+| Needed read | Pin surface (`LevelRef`) | Verdict |
+|---|---|---|
+| block Y | the tick event's `pos` | present |
+| min build height / height | `height(host)` → `(min_y, height)` | present |
+| logical height | `logical_height(host)` | present |
+| sky at +4 | `can_see_sky(host, pos+4)` | present |
+| fluid at +4 | `fluid_state(host, pos+4)` → `FluidState.is_empty()` (`None` outside the build height reads empty, as vanilla's outside-height answer) | present |
+| dimension blacklist | `dimension_type(host).id` — by vanilla id (`the_nether`, `the_end`); no dimension-tag read exists (`blocked(LevelRef::dimension_in_tag)` for the tag itself, recorded below) | approximation |
+
+### Change
+
+- `src/runtime.rs`: `WindGenerator` (200,000 FE buffer), `WindEnvironment`,
+  `wind_min_y`/`wind_max_y`/`wind_above_y`, `wind_generation`,
+  `WIND_MAX_OUTPUT` 960, `WindTick::active` — the jar interpolation in f64
+  (6 new tests: minimum height 60, interpolation at y=64/100/171 =
+  122/173/274, ceiling clamp 480, sky/fluid/blacklist gates, full buffer,
+  doubled emit cap).
+- `src/wind_generator.rs`: the Part (tick: read heights and the +4 cell →
+  produce → emit front and down → sync `active`), the output-only
+  200,000 FE buffer declaration (960 FE/t), the in-place level read, and
+  the wind share of `/mekanismgenerators info|energy`. The info line
+  carries the tick's `produced`, `above`, `miny` and `maxy` so the check
+  recomputes the jar's exact generation from the game's own heights.
+- Content: `wind_generator` block (barrel template + `active`, as heat and
+  solar), blockstate `facing × open × active` on a placeholder cube model
+  (the jar model is `mekanism:block/nothing` — the rotor is a renderer,
+  not carried; recorded below), self-drop loot, the jar's recipe, lang
+  keys, creative tab and pickaxe tag entries.
+- `horizon-mod.toml`: 0.2.5 → **0.2.6**.
+
+### Red → green
+
+1. **Unit red** (`sdk-wind-red.log`, exit 101): the six wind tests landed
+   without the rule (25 errors: `WindGenerator`/`wind_generation` missing).
+2. **Green**: 56 unit tests (47 + 6 wind runtime + 3 wind glue), clippy
+   `-D warnings` exit 0, `fmt --check` clean (one clippy
+   `unnecessary_map_or` fixed on the way).
+3. **Green first in game**: default run `PASS` + `EXIT:0`
+   (`e2e-wind-default.log`); `SELFTEST=wind` fails as required
+   (`e2e-wind-selftest.log`, `FAIL … EXIT:1`). All heat legs (fuel,
+   emission, tank pump, active/comparator/menu, persistence) and all
+   solar legs (noon 44 FE/t, shade, night) stay green in the same run.
+
+### Ladder (all through `ports/tools/build-slot.sh`, from inside the port;
+`BUILD_LOCAL=1` scoped to the launcher `build-game.sh` step only, because
+the forwarded build cannot see the local launcher install — the remote
+attempt failed with the nightly uninstalled, see the report)
+
+| Step | Result | Evidence |
+|---|---|---|
+| unit red | exit 101, 25 errors | `sdk-wind-red.log` |
+| unit tests | **56 passed**, 0 failed, exit 0 | `sdk-wind-test.log` |
+| lints | `cargo clippy --all-targets -- -D warnings` exit 0 | `sdk-wind-clippy.log` |
+| format | `cargo fmt --check` clean, exit 0 | `sdk-wind-fmtcheck.log` |
+| build ×2 + cmp | byte-identical (`cmp` exit 0) | `sdk-wind-build.log`, `sdk-wind-build2.log`, `sdk-wind-build3.log` |
+| registry check | `0.2.6 (native-mod, format native-1/11cd443…/e59da90…, for 26.3)`, **65,851 B**, exit 0 | `sdk-wind-check.log` |
+| fits | `11cd443  made for`, exit 0 | `sdk-wind-fits.log` |
+| launcher game | `native-11cd443-69b95a9fa15d` (mekanism + mekanismgenerators 0.2.6 + rangedpumps), exit 0 | `mekanismgenerators-e2e/build-game-wind.log` |
+| in-game | `PASS` + `EXIT:0` | `mekanismgenerators-e2e/e2e-wind-default.log` |
+| fail-capable | `SELFTEST=wind` → `FAIL` + `EXIT:1` | `mekanismgenerators-e2e/e2e-wind-selftest.log` |
+
+**Package:** `mekanismgenerators.hmod` **65,851 B**, SHA-256
+`28e9e851aa2a380c1c16d8f52bcbf2e421943f8cb972433cab3d88a601682612` (a copy
+with its hash is in `ports/_shared/evidence/mekanismgenerators/`). Changed
+from 0.2.5 (`906dc9e3…`): the wind block, its content and its tick.
+
+### The in-game check (quoted from `e2e-wind-default.log`)
+
+```
+  wind at y=100: mekanismgenerators:wind_generator at 12,100,8: 9169/200000 FE, producing 173 FE/t, above 104, miny 24, maxy 319, facing north, t=2061
+  jar production at above 104 between miny 24 and maxy 319: 173 FE/t
+  wind state at y=100: mekanismgenerators:wind_generator[active=true,facing=north,open=false]
+  blocked wind: mekanismgenerators:wind_generator at 12,100,12: 0/200000 FE, producing 0 FE/t, above 104, miny 24, maxy 319, facing north, t=2072
+  blocked wind state: mekanismgenerators:wind_generator[active=false,facing=north,open=false]
+  wind at y=315: mekanismgenerators:wind_generator at 12,315,8: 32160/200000 FE, producing 480 FE/t, above 319, miny 24, maxy 319, facing north, t=2201
+  jar production at above 319 between miny 24 and maxy 319: 480 FE/t
+  wind state at y=315: mekanismgenerators:wind_generator[active=true,facing=north,open=false]
+```
+
+What it proves:
+
+- **low height**: `producing 173 FE/t` — recomputed in the harness from
+  the parsed `above 104`, `miny 24`, `maxy 319` through the jar formula,
+  not merely `> 0` — with `active=true` parsed from `ctl block` and the
+  buffer charging (9,169 FE).
+- **sky-blocked twin**: a roof slab over its +4 cell reads `producing 0`,
+  0 FE stored, `active=false` at the same height.
+- **ceiling clamp**: at y=315 the +4 cell clamps at maxy 319 and reads
+  the jar maximum **480 FE/t**, `active=true`, 32,160 FE stored.
+- The control leg (unmodified game) asserts the wind id is unknown there
+  (`Unknown block type 'mekanismgenerators:wind_generator'`), and every
+  heat and solar leg stays green in the same run.
+
+### Coverage after this slice
+
+| Family (jar) | State | Where |
+|---|---|---|
+| heat generator (fuel→lava, capacitor, buffer, emission, tank capability, active/comparator/menu) | `tested` | slices 1–4 legs, still green in this run |
+| solar generator (sun rule, 96,000 buffer, bottom emit declaration, active) | `tested` | slice 5 leg, still green in this run |
+| **wind generator** (altitude interpolation, 200,000 buffer, front+bottom emit declaration, active) | `tested` | this leg: y=100 exact 173 FE/t + active, roofed twin 0, y=315 clamp 480 FE/t + active, `SELFTEST=wind` invert |
+| wind recipe (`wind.json`) | `blocked(no c:ingots/osmium, c:circuits/basic, mekanism:alloys/infused, mekanism:energy_tablet providers)` | carried from the jar; the game logs `recipes: invalid ingredient …`; not claimed as craftable |
+| heat and solar recipes | `blocked(no c:ingots/osmium provider)` | unchanged |
+| custom GUI screens, `active` model/light/particles, custom shapes, side configuration, comparator/menu on solar and wind, energy drain slot on wind/solar | `not ported` | gaps below |
+| bio/gas/advanced-solar generators, reactors, turbine, suit modules | `not ported` | §"Deviations and gaps" 11 |
+
+No upstream defect was found in this family: the interpolation, the
+clamps, the +4 sky/fluid gates and the front/bottom emit sides all match
+the tag read.
+
+### Gaps after slice 6
+
+1. **No rotor renderer or sound**: the jar's block model is
+   `mekanism:block/nothing` with a block-entity renderer spinning the
+   blades (and a wind sound); this port carries a placeholder cube model
+   on the carried heat texture. Both `active` values render it; the
+   `active` state itself flips correctly.
+2. **The 20-tick multiplier refresh is not reproduced**: upstream caches
+   `currentMultiplier` and `active` and refreshes them every 20 ticks;
+   this port recomputes every tick. The settled values are identical;
+   only a sky/fluid change inside a 20-tick window would read one refresh
+   sooner here.
+3. **Blacklist by dimension id, not tag**: the pin has no dimension-tag
+   read, so `minecraft:the_nether` and `minecraft:the_end` stand in for
+   the `mekanism:no_wind` tag (`blocked(LevelRef::dimension_in_tag)` for
+   the tag itself; the tag's contents live in the parent jar and were not
+   read for this slice). A modded dimension in the tag would still
+   produce here.
+4. **No energy drain slot** (upstream's `EnergyInventorySlot`), **no
+   comparator or menu** on the wind generator, and the declared extract
+   reaches every face where upstream's capacity exposes front/bottom
+   only (the heat/solar deviation shape).
+5. **Front/bottom pushes are declared and coded but not separately
+   proven against an acceptor** in this slice (the heat front-face leg
+   proves the shared push shape; a cube-below/front wind leg is the
+   natural add-on, as with solar gap 4).
+6. Everything else from §"Deviations and gaps (slice 1)" is unchanged
+   (custom screens/models/shapes, side configuration, break-state
+   carry-over, the other generators, reactors, turbine).
+
 ## Next slice
 
-The next family in the port's own order ("Next slices" 2, continued) is the
-**Wind Generator** — the same `TileEntityGenerator` shape with an
-altitude-driven fuel rule (`windGenerationMin`/`windGenerationMax` between
-`windGenerationMinY`/`windGenerationMaxY` in the jar config, to be read from
-the tag first, not the heat or solar numbers). It fits the tier as a
-**machines** feature (block entity, FE buffer, tick, `active` state, bottom
-or front emit per its jar `ENERGY_SIDES`), and it is provable on the same
-three-mod launcher build: place two wind generators in the arena column, one
-at a low Y and one near the build ceiling, and assert the parsed
-`/mekanismgenerators info` line reports the jar's exact `producing` FE/t for
-each height (and `active=true` where it produces), with the low one at its
-jar minimum — heights and rates read from the tag first. The solar emit-down
-acceptor leg (gap 4 above), the advanced solar generator, and the
+The next family is the **solar emit-down acceptor leg** (slice 5 gap 4):
+the solar generator's bottom push is declared and coded but never proven
+against an acceptor. It fits the tier as the same machines feature (the
+buffer, its capability and its tick already exist) on the same three-mod
+launcher build: place a `mekanism:basic_energy_cube` below the noon solar
+generator at (8,100,8) and a control cube above it, drain the generator,
+and assert the parsed cube-below gain over ~100 ticks matches the
+doubled plains peak (88 FE/t, ~8,800 FE) while the cube above stays at
+its starting FE — with `SELFTEST=solar-emit` inverting the gain
+expectation. Behind it: the advanced solar generator, and the
 heat-generator remainder (custom screen, `active` model/light,
-break-state) stay behind it.
+break-state carry-over).
 
 Skills: superpowers/using-superpowers,brainstorming,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices

@@ -503,6 +503,169 @@ impl SolarGenerator {
     }
 }
 
+/// The Wind Generator's FE buffer capacity (`storage.windGenerator`,
+/// 200,000 FE in `GeneratorsStorageConfig`: class constant `ldc2_w 200000l`).
+pub const WIND_CAPACITY: i32 = 200_000;
+
+/// The Wind Generator's minimum generation (`windGenerationMin`, 60 FE/t in
+/// `GeneratorsConfig`: class constant `ldc2_w 60l`).
+pub const WIND_GENERATION_MIN: i32 = 60;
+
+/// The Wind Generator's maximum generation (`windGenerationMax`, 480 FE/t:
+/// class constant `ldc2_w 480l`).
+pub const WIND_GENERATION_MAX: i32 = 480;
+
+/// The config's minimum Y (`windGenerationMinY`, default 24: `bipush 24` in
+/// `GeneratorsConfig`, clamped by the level's minimum build height).
+pub const WIND_GENERATION_MIN_Y: i32 = 24;
+
+/// The most FE a side may take from the wind generator:
+/// `TileEntityGenerator.updateMaxOutputRaw` doubles the constructor's
+/// supplier value, which for wind is `windGenerationMax` (480), so 960 FE/t.
+pub const WIND_MAX_OUTPUT: i32 = WIND_GENERATION_MAX * 2;
+
+/// What the world offers a wind generator one tick: the block's height, the
+/// level's build heights and logical height (the clamps of
+/// `TileEntityWindGenerator.getMultiplier`), whether the cell four above the
+/// block sees the sky and holds no fluid, and whether the dimension is on
+/// the no-wind blacklist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindEnvironment {
+    /// The block's Y (`BlockPos.getY`); the reading cell is four above it.
+    pub y: i32,
+    /// `Level.getMinBuildHeight`.
+    pub min_build_height: i32,
+    /// `Level.getMaxBuildHeight` (minimum build height plus level height).
+    pub max_build_height: i32,
+    /// `DimensionType.logicalHeight` (`Level.getLogicalHeight`).
+    pub logical_height: i32,
+    /// `Level.canSeeSky` at the cell four above the block.
+    pub can_see_sky_above: bool,
+    /// Whether the fluid state four above the block is empty
+    /// (`Level.getFluidState(...).isEmpty`).
+    pub fluid_empty_above: bool,
+    /// Whether the dimension type is in Mekanism's `NO_WIND` tag
+    /// (`isBlacklistDimension` in `setLevel`).
+    pub blacklisted: bool,
+}
+
+/// The effective minimum Y: the config minimum clamped up to the level's
+/// minimum build height (`Math.max(windGenerationMinY, getMinBuildHeight())`).
+#[must_use]
+pub fn wind_min_y(environment: &WindEnvironment) -> i32 {
+    WIND_GENERATION_MIN_Y.max(environment.min_build_height)
+}
+
+/// The effective maximum Y: the clamped build ceiling,
+/// `min(getMaxBuildHeight(), minBuildHeight + logicalHeight) - 1`. The
+/// config maximum Y defaults to `DimensionType.MAX_Y`
+/// (`GeneratorsConfig` reads that field), which no legal dimension's
+/// logical ceiling reaches, so the world clamp is the binding one.
+#[must_use]
+pub fn wind_max_y(environment: &WindEnvironment) -> i32 {
+    let logical_top = environment
+        .min_build_height
+        .saturating_add(environment.logical_height);
+    environment.max_build_height.min(logical_top) - 1
+}
+
+/// The height the interpolation reads: the cell four above the block
+/// (`getBlockPos().above(4)`), clamped between the effective min and max Y.
+#[must_use]
+pub fn wind_above_y(environment: &WindEnvironment) -> i32 {
+    (environment.y + 4).clamp(
+        wind_min_y(environment),
+        wind_max_y(environment).max(wind_min_y(environment)),
+    )
+}
+
+/// `TileEntityWindGenerator.getCurrentGeneration`: the interpolated height
+/// generation truncated to a long, or 0 when the +4 cell holds fluid, does
+/// not see the sky, or the dimension is blacklisted. The interpolation is
+/// in f64 exactly as upstream (`(max-min) as f64 / (maxY-minY) as f64`, then
+/// `min + slope * (y - minY)`); the truncation is the `as i32` cast, as
+/// `MathUtils.clampToLong` casts.
+#[must_use]
+pub fn wind_generation(environment: &WindEnvironment) -> i32 {
+    if environment.blacklisted || !environment.fluid_empty_above || !environment.can_see_sky_above {
+        return 0;
+    }
+    let min_y = wind_min_y(environment);
+    let max_y = wind_max_y(environment);
+    if max_y <= min_y {
+        return WIND_GENERATION_MIN;
+    }
+    let slope = f64::from(WIND_GENERATION_MAX - WIND_GENERATION_MIN) / f64::from(max_y - min_y);
+    let at = f64::from(wind_above_y(environment) - min_y);
+    (f64::from(WIND_GENERATION_MIN) + slope * at) as i32
+}
+
+/// What one wind tick did: the FE that reached the buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindTick {
+    /// FE added to the buffer this tick (upstream's production rate: the
+    /// generation when active, clamped by the buffer's space).
+    pub produced: i32,
+}
+
+impl WindTick {
+    /// Whether this tick makes the generator the `active` block: it produced
+    /// FE into a buffer with room. Upstream sets `active` from
+    /// `canFunction && currentMultiplier != 0` on its 20-tick refresh; a
+    /// full buffer makes `canFunction` false, which is the same reading.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.produced > 0
+    }
+}
+
+/// A Wind Generator: its FE buffer. It has no fuel, no tank and no heat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindGenerator {
+    /// Stored FE, the int `energy` in the block entity's saved compound.
+    pub energy: i32,
+}
+
+impl WindGenerator {
+    /// A generator with an empty buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { energy: 0 }
+    }
+
+    /// A generator read back from a saved compound, clamped to the buffer.
+    #[must_use]
+    pub fn from_saved(energy: i32) -> Self {
+        Self {
+            energy: energy.clamp(0, WIND_CAPACITY),
+        }
+    }
+
+    /// One server tick (`TileEntityWindGenerator.onUpdateServer`): when the
+    /// multiplier is non-zero, the generator can function and the buffer has
+    /// room, the current generation reaches the buffer.
+    pub fn tick(&mut self, environment: WindEnvironment) -> WindTick {
+        let room = WIND_CAPACITY - self.energy;
+        let produced = wind_generation(&environment).min(room).max(0);
+        self.energy += produced;
+        WindTick { produced }
+    }
+
+    /// What this tick offers an emitting side: the buffer, capped by the
+    /// output rate and by the room the acceptor has.
+    #[must_use]
+    pub fn output_offer(&self, room: i32, max_output: i32) -> i32 {
+        self.energy.min(max_output.max(0)).min(room.max(0)).max(0)
+    }
+
+    /// Take the FE the acceptor accepted out of the buffer.
+    pub fn emit(&mut self, accepted: i32) -> i32 {
+        let moved = accepted.clamp(0, self.energy.max(0));
+        self.energy -= moved;
+        moved
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,6 +1149,99 @@ mod tests {
             "the emit cap is the doubled peak"
         );
         assert_eq!(generator.energy, 912);
+    }
+
+    /// An open-sky overworld at block height `y`: min build height -64, max
+    /// 320, logical height 384, nothing above the +4 cell, no fluid there.
+    fn wind_env(y: i32) -> WindEnvironment {
+        WindEnvironment {
+            y,
+            min_build_height: -64,
+            max_build_height: 320,
+            logical_height: 384,
+            can_see_sky_above: true,
+            fluid_empty_above: true,
+            blacklisted: false,
+        }
+    }
+
+    #[test]
+    fn wind_at_the_minimum_height_makes_the_minimum_generation() {
+        // Jar: above = y+4 clamped to [max(24, minY), ...] = 24 at y=20, so
+        // 60 + (480-60)/(319-24) * (24-24) = 60 FE/t.
+        assert_eq!(wind_generation(&wind_env(20)), 60);
+        let mut generator = WindGenerator::new();
+        let tick = generator.tick(wind_env(20));
+        assert_eq!(tick.produced, 60);
+        assert!(tick.active(), "producing is the active state");
+        assert_eq!(generator.energy, 60);
+    }
+
+    #[test]
+    fn wind_generation_interpolates_by_height() {
+        // y=100: above 104; 60 + 420/295 * 80 = 173.89... truncates to 173.
+        assert_eq!(wind_generation(&wind_env(100)), 173);
+        // y=171: above 175; 60 + 420/295 * 151 = 274.91... truncates to 274.
+        assert_eq!(wind_generation(&wind_env(171)), 274);
+        // y=64: above 68; 60 + 420/295 * 44 = 122.64... truncates to 122.
+        assert_eq!(wind_generation(&wind_env(64)), 122);
+    }
+
+    #[test]
+    fn wind_at_the_ceiling_clamp_makes_the_maximum_generation() {
+        // The clamped max Y is min(320, -64+384) - 1 = 319; y=315 puts the
+        // +4 cell at 319, and anything higher clamps to the same value:
+        // 60 + 420/295 * (319-24) = 480 FE/t.
+        assert_eq!(wind_generation(&wind_env(315)), 480);
+        assert_eq!(wind_generation(&wind_env(400)), 480);
+        assert_eq!(wind_above_y(&wind_env(315)), 319);
+        assert_eq!(wind_max_y(&wind_env(315)), 319);
+        assert_eq!(wind_min_y(&wind_env(315)), 24);
+    }
+
+    #[test]
+    fn wind_blocked_sky_fluid_or_blacklist_dimension_makes_nothing() {
+        let mut shaded = wind_env(315);
+        shaded.can_see_sky_above = false;
+        assert_eq!(wind_generation(&shaded), 0, "canSeeSky(+4) is required");
+        let mut wet = wind_env(315);
+        wet.fluid_empty_above = false;
+        assert_eq!(wind_generation(&wet), 0, "the +4 cell must hold no fluid");
+        let mut blacklisted = wind_env(315);
+        blacklisted.blacklisted = true;
+        assert_eq!(wind_generation(&blacklisted), 0, "NO_WIND dimensions");
+        let mut generator = WindGenerator::new();
+        let tick = generator.tick(shaded);
+        assert_eq!(tick.produced, 0);
+        assert!(!tick.active());
+        assert_eq!(generator.energy, 0);
+    }
+
+    #[test]
+    fn a_full_wind_buffer_makes_nothing_and_is_inactive() {
+        let mut generator = WindGenerator::from_saved(WIND_CAPACITY);
+        let tick = generator.tick(wind_env(315));
+        assert_eq!(tick.produced, 0, "no room, no production");
+        assert!(!tick.active());
+        assert_eq!(generator.energy, WIND_CAPACITY);
+        let mut almost = WindGenerator::from_saved(WIND_CAPACITY - 10);
+        let tick = almost.tick(wind_env(315));
+        assert_eq!(tick.produced, 10, "production clamps to the buffer space");
+        assert_eq!(almost.energy, WIND_CAPACITY);
+    }
+
+    #[test]
+    fn the_wind_max_output_is_twice_the_max_generation() {
+        // TileEntityGenerator.updateMaxOutputRaw doubles the supplier value;
+        // the wind constructor supplies windGenerationMax (480), so 960 FE/t.
+        assert_eq!(WIND_MAX_OUTPUT, 960);
+        let mut generator = WindGenerator::from_saved(5_000);
+        assert_eq!(
+            generator.emit(generator.output_offer(i32::MAX, WIND_MAX_OUTPUT)),
+            960,
+            "the emit cap is the doubled max generation"
+        );
+        assert_eq!(generator.energy, 4_040);
     }
 
     #[test]

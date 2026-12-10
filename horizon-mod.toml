@@ -1,6 +1,6 @@
 id = "mekanismgenerators"
 name = "Mekanism: Generators"
-version = "0.2.5"
+version = "0.2.6"
 description = """A port of Mekanism: Generators for Horizon: the Heat Generator and the Solar Generator. One block
 whose fuel slot turns burnable items into lava, a 24,000 mB lava tank, a heat capacitor fed by the
 burning lava, the lava beside it and an ultrawarm dimension, and a 160,000 FE buffer filled by the
@@ -16,7 +16,10 @@ fill, and using the block opens a vanilla menu on the fuel slot (coal put in the
 consumed by the same fuel rule). The Solar Generator makes FE from the sun alone into a
 96,000 FE buffer (50 FE/t at peak sun brightness in a biome with peak multiplier 1, a
 fifth of the peak while it rains), emits from its bottom face, and reads `active` while
-it produces. Not yet ported: the other generators, the reactors
+it produces. The Wind Generator makes FE from altitude into a 200,000 FE buffer
+(60 FE/t at the minimum height rising to 480 FE/t at the logical ceiling, read four
+blocks above the block), emits from its front and bottom faces, and reads `active`
+while it produces. Not yet ported: the other generators, the reactors
 and turbine, upstream's custom GUI screen and the `active` model."""
 authors = ["Aidan C. Brady", "AdLf0208"]
 license = "MIT"

@@ -20,6 +20,7 @@ use mod_api::{
 
 mod heat_generator;
 mod solar_generator;
+mod wind_generator;
 
 pub mod runtime;
 
@@ -83,6 +84,14 @@ impl Hooks for Mod {
         {
             context.refuse(&error.to_string());
         }
+        let wind = registrar.block_key(wind_generator::GENERATOR);
+        registrar.block_energy(&wind, wind_generator::battery());
+        let wind_kind = wind_generator::declare(registrar);
+        if let Err(error) =
+            registrar.block_entity_part(&wind_kind, wind_generator::WindGeneratorPart)
+        {
+            context.refuse(&error.to_string());
+        }
     }
 
     /// `/mekanismgenerators info|energy`: the harness controls the in-game check
@@ -124,6 +133,7 @@ impl Hooks for Mod {
                 }
                 heat_generator::info_line(host, *pos)
                     .or_else(|| solar_generator::info_line(host, *pos))
+                    .or_else(|| wind_generator::info_line(host, *pos))
                     .unwrap_or_else(|| "No block entity there.".to_owned())
             }
             ["mekanismgenerators", "energy"] => {
@@ -133,6 +143,7 @@ impl Hooks for Mod {
                 };
                 match heat_generator::set_energy(host, *pos, *amount)
                     .or_else(|| solar_generator::set_energy(host, *pos, *amount))
+                    .or_else(|| wind_generator::set_energy(host, *pos, *amount))
                 {
                     Some(after) => format!("Energy set to {after} FE."),
                     None => "No block entity there.".to_owned(),

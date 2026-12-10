@@ -9,5 +9,9 @@
   "container.mekanismgenerators.solar_generator": "Solar Generator",
   "description.mekanismgenerators.solar_generator": "A generator that uses the power of the sun to produce energy.",
   "item.mekanismgenerators.solar_generator": "Solar Generator",
-  "item.mekanismgenerators.solar_panel": "Solar Panel"
+  "item.mekanismgenerators.solar_panel": "Solar Panel",
+  "block.mekanismgenerators.wind_generator": "Wind Generator",
+  "container.mekanismgenerators.wind_generator": "Wind Generator",
+  "description.mekanismgenerators.wind_generator": "A generator that uses the strength of the wind to produce energy, with greater efficiency at higher levels.",
+  "item.mekanismgenerators.wind_generator": "Wind Generator"
 }

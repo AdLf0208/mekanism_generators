@@ -50,6 +50,13 @@
 #    player's inventory into the menu's fuel slot is consumed by the fuel
 #    rule (lava > 0, burning, fuel empty). This leg relaunches `--offscreen`
 #    because `ctl click-slot` needs a renderer.
+#  - **the Wind Generator follows altitude**: an open-sky wind generator at
+#    arena height produces the jar's exact interpolated FE/t for the cell
+#    four above it (parsed `above`/`miny`/`maxy` recomputed through
+#    `trunc(60 + 420/(maxy-miny) * (above-miny))`) with `active=true`; one
+#    near the build ceiling produces the 480 FE/t maximum; a twin whose +4
+#    cell is roofed over produces 0 inactive. `SELFTEST=wind` inverts the
+#    low-height assertion.
 #  - **the Solar Generator follows the sun**: at a clear noon an unfuelled
 #    solar generator produces the jar's exact FE/t for that tick (parsed
 #    `producing`, `peak` and `day` recomputed through
@@ -210,6 +217,18 @@ print(int(50 * (b * 0.8 + 0.2) * peak))
 PY
 }
 burning_of() { sed -nE 's/.*burning (true|false).*/\1/p' <<<"$1"; }
+above_of() { sed -nE 's/.*above ([-0-9]+),.*/\1/p' <<<"$1"; }
+miny_of() { sed -nE 's/.*miny ([-0-9]+),.*/\1/p' <<<"$1"; }
+maxy_of() { sed -nE 's/.*maxy ([-0-9]+),.*/\1/p' <<<"$1"; }
+# The jar's wind generation for one tick, recomputed from the info line's
+# parsed clamped heights: trunc(60 + (480-60)/(maxy-miny) * (above-miny)).
+expected_wind() { # expected_wind ABOVE MINY MAXY
+    python3 - "$1" "$2" "$3" <<'PY'
+import sys
+above, miny, maxy = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+print(int(60 + (480 - 60) / (maxy - miny) * (above - miny)))
+PY
+}
 # The full block-state string `ctl block` reports (id plus every property).
 block_state_of() { ctl block "$1" "$2" "$3" | jq -r '.state // .name // .block // empty'; }
 # The `active` property of that state string.
@@ -307,6 +326,7 @@ control_leg() {
         arena
         ctl command "setblock 0 100 0 $GENERATOR" >/dev/null || true
         ctl command "setblock 0 100 1 mekanismgenerators:solar_generator" >/dev/null || true
+        ctl command "setblock 0 100 2 mekanismgenerators:wind_generator" >/dev/null || true
         ctl give "$GENERATOR" 1 >/dev/null 2>&1 || true
         ctl wait 6
         local placed
@@ -316,6 +336,9 @@ control_leg() {
         placed=$(ctl block 0 100 1 | jq -r '.name // .block // ""')
         echo "  placed solar block: $placed"
         [ "$placed" = "minecraft:air" ] || fail "the control game holds $placed, so the solar block id was known"
+        placed=$(ctl block 0 100 2 | jq -r '.name // .block // ""')
+        echo "  placed wind block: $placed"
+        [ "$placed" = "minecraft:air" ] || fail "the control game holds $placed, so the wind block id was known"
         ctl inventory | jq -e --arg item "$GENERATOR" \
             '[(.hotbar // [])[], (.main // [])[] | select(.item == $item)] | length == 0' >/dev/null \
             || fail "the control game gave a heat generator item"
@@ -661,6 +684,67 @@ echo "  solar state at night: $night_state"
 [ "$(active_of 8 100 8)" != true ] || fail "the night generator reads active=true: $night_state"
 ctl command "time set 6000" >/dev/null
 
+echo "== the Wind Generator: altitude, ceiling clamp and blocked sky =="
+WIND=mekanismgenerators:wind_generator
+# Low height: the arena floor generator at y=100 reads the cell at y=104.
+# The jar interpolates 60..480 FE/t between the effective minY (24) and the
+# clamped ceiling; `above`, `miny` and `maxy` are parsed from the info line
+# and the expected production is recomputed through the jar formula.
+place 12 100 8 "$WIND"
+place 12 100 12 "$WIND"
+ctl command "fill 11 105 11 13 105 13 minecraft:stone" >/dev/null
+set_energy 12 100 8 0
+set_energy 12 100 12 0
+ctl wait 40
+wind_low_line=$(info 12 100 8)
+echo "  wind at y=100: $wind_low_line"
+[ "$(energy_of "$wind_low_line")" -gt 0 ] || fail "a wind generator at y=100 stored no FE: $wind_low_line"
+[ "$(produced_of "$wind_low_line")" -gt 0 ] || fail "a wind generator at y=100 produces nothing: $wind_low_line"
+[ "$(above_of "$wind_low_line")" = 104 ] || fail "the low generator did not read y+4: $wind_low_line"
+[ "$(miny_of "$wind_low_line")" = 24 ] || fail "the low generator's miny is not the jar config minimum: $wind_low_line"
+want_wind=$(expected_wind "$(above_of "$wind_low_line")" "$(miny_of "$wind_low_line")" "$(maxy_of "$wind_low_line")")
+echo "  jar production at above $(above_of "$wind_low_line") between miny $(miny_of "$wind_low_line") and maxy $(maxy_of "$wind_low_line"): $want_wind FE/t"
+[ "$want_wind" = 173 ] || fail "the parsed heights do not give the jar's y=100 production (173): above=$(above_of "$wind_low_line") miny=$(miny_of "$wind_low_line") maxy=$(maxy_of "$wind_low_line")"
+[ "$(produced_of "$wind_low_line")" = "$want_wind" ] \
+    || fail "the y=100 production is $(produced_of "$wind_low_line") FE/t, the jar formula says $want_wind: $wind_low_line"
+wind_low_state=$(block_state_of 12 100 8)
+echo "  wind state at y=100: $wind_low_state"
+[ "$(active_of 12 100 8)" = true ] || fail "the producing wind generator does not read active=true: $wind_low_state"
+if [ "$SELFTEST" = wind ]; then
+    fail "SELFTEST=wind flipped: the y=100 generator produced $(produced_of "$wind_low_line") FE/t as it should ($wind_low_line)"
+fi
+echo "== the roofed wind twin makes nothing =="
+wind_blocked_line=$(info 12 100 12)
+echo "  blocked wind: $wind_blocked_line"
+[ "$(produced_of "$wind_blocked_line")" = 0 ] || fail "the roofed wind generator produced FE: $wind_blocked_line"
+[ "$(energy_of "$wind_blocked_line")" = 0 ] || fail "the roofed wind generator stored FE: $wind_blocked_line"
+wind_blocked_state=$(block_state_of 12 100 12)
+echo "  blocked wind state: $wind_blocked_state"
+[ "$(active_of 12 100 12)" != true ] || fail "the roofed wind generator reads active=true: $wind_blocked_state"
+echo "== near the build ceiling the production clamps to the jar maximum =="
+ctl tp 12.5 316 10.5 >/dev/null
+ctl wait 20
+ctl command "fill 10 314 6 14 314 10 minecraft:stone" >/dev/null
+ctl wait 20
+place 12 315 8 "$WIND"
+set_energy 12 315 8 0
+ctl wait 60
+wind_high_line=$(info 12 315 8)
+echo "  wind at y=315: $wind_high_line"
+[ "$(energy_of "$wind_high_line")" -gt 0 ] || fail "a wind generator at y=315 stored no FE: $wind_high_line"
+[ "$(above_of "$wind_high_line")" = 319 ] || fail "the ceiling generator did not clamp at maxy: $wind_high_line"
+[ "$(maxy_of "$wind_high_line")" = 319 ] || fail "the ceiling generator's maxy is not the overworld logical ceiling minus one: $wind_high_line"
+want_wind_high=$(expected_wind "$(above_of "$wind_high_line")" "$(miny_of "$wind_high_line")" "$(maxy_of "$wind_high_line")")
+echo "  jar production at above $(above_of "$wind_high_line") between miny $(miny_of "$wind_high_line") and maxy $(maxy_of "$wind_high_line"): $want_wind_high FE/t"
+[ "$want_wind_high" = 480 ] || fail "the parsed ceiling heights do not give the jar maximum (480): $wind_high_line"
+[ "$(produced_of "$wind_high_line")" = "$want_wind_high" ] \
+    || fail "the y=315 production is $(produced_of "$wind_high_line") FE/t, the jar formula says $want_wind_high: $wind_high_line"
+wind_high_state=$(block_state_of 12 315 8)
+echo "  wind state at y=315: $wind_high_state"
+[ "$(active_of 12 315 8)" = true ] || fail "the ceiling wind generator does not read active=true: $wind_high_state"
+ctl tp 0.5 100 3.5 >/dev/null
+ctl wait 10
+
 echo "== the menu: coal inserted through the block's menu is consumed by the fuel rule =="
 # A fresh third generator, so the only coal it ever sees arrives through its
 # menu. Relaunched --offscreen: click-slot needs a renderer (see the header).
@@ -709,4 +793,4 @@ if [ "$SELFTEST" = 1 ]; then
     echo "SELFTEST finished without failing (this is a bug in the test)"
     exit 1
 fi
-echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, a pump beside an unfuelled generator fills its lava tank through the fluid capability so the lava rises and the temp climbs above 300.0 K with an empty fuel slot while the same generator without the pump stays at lava 0 and 300.0 K, idle generators read active=false and burning ones (hopper-fed and pump-fed with an empty fuel slot) read active=true in their block state, a comparator beside the pump-fed generator reads its tank fill on the vanilla scale while stone reads 0, coal clicked into a fresh generator through its opened menu is consumed into lava with burning true and active=true, a solar generator at a clear noon produces the jar's exact FE/t with active=true and no fuel while its shaded twin under a roof and itself at night produce 0 inactive, and the FE, lava and heat survive a save and relaunch"
+echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, a pump beside an unfuelled generator fills its lava tank through the fluid capability so the lava rises and the temp climbs above 300.0 K with an empty fuel slot while the same generator without the pump stays at lava 0 and 300.0 K, idle generators read active=false and burning ones (hopper-fed and pump-fed with an empty fuel slot) read active=true in their block state, a comparator beside the pump-fed generator reads its tank fill on the vanilla scale while stone reads 0, coal clicked into a fresh generator through its opened menu is consumed into lava with burning true and active=true, a solar generator at a clear noon produces the jar's exact FE/t with active=true and no fuel while its shaded twin under a roof and itself at night produce 0 inactive, wind generators produce the jar's exact altitude-interpolated FE/t (173 FE/t at y=100 with active=true, 480 FE/t clamped at the y=315 ceiling, 0 inactive under a roof over the +4 cell), and the FE, lava and heat survive a save and relaunch"

@@ -77,6 +77,35 @@ Read from the same tag (`TileEntitySolarGenerator.java`, `TileEntityGenerator.ja
 - Emits from the **bottom** at `2 × trunc(50 × peak)` FE/t; `active` while
   producing into a non-full buffer. Plains clear noon: **44 FE/t**.
 
+## Wind Generator (slice 6 addendum, 2026-12-10)
+
+Read from the jar (`TileEntityWindGenerator`, `GeneratorsConfig` /
+`GeneratorsStorageConfig` class constants, `blockstates/wind_generator.json`,
+`models/block/wind_generator.json`, `recipe/generator/wind.json`) at the same
+tag:
+
+- `windGenerationMin` **60 FE/t**, `windGenerationMax` **480 FE/t**,
+  `windGenerationMinY` default **24**, `windGenerationMaxY` default
+  `DimensionType.MAX_Y`; `storage.windGenerator` **200,000 FE**.
+- Multiplier: the cell four above the block must hold no fluid and see the
+  sky, else 0. Effective min Y is `max(24, getMinBuildHeight())`; effective
+  max Y is `min(getMaxBuildHeight(), minBuildHeight + logicalHeight) - 1`;
+  the +4 Y clamps between them and generation interpolates linearly in
+  f64 (`60 + (480-60)/(maxY-minY) * (y-minY)`), truncated via
+  `getCurrentGeneration` (`clampToLong(60 * multiplier)`, the multiplier
+  being `interp / 60`) — i.e. trunc of the interpolation. The multiplier
+  refreshes every 20 ticks upstream (`ticker % 20`); `active` follows
+  `canFunction && multiplier != 0`, and production needs a non-full buffer.
+  A dimension in the `mekanism:no_wind` tag (read in `setLevel`) produces
+  nothing and reads inactive.
+- Emits from **front and bottom** (`ENERGY_SIDES = {FRONT, BOTTOM}`) at
+  `getMaxOutput` = 2 x the `windGenerationMax` supplier value = **960 FE/t**.
+- The block model in the jar is `mekanism:block/nothing` (the rotor is a
+  block-entity renderer); there is no `active` variant in the jar
+  blockstate (4 facings only — the `active` property is on the block type).
+- Recipe ` O / OAO / ECE` over `c:ingots/osmium`, `mekanism:alloys/infused`,
+  `c:circuits/basic`, `mekanism:energy_tablet` (jar `recipe/generator/wind.json`).
+
 ## Where the rewrite differs
 
 Recorded in full in `../mekanismgenerators/notes.md`; the source-level ones are:

@@ -4,6 +4,7 @@
   "items": [
     "mekanismgenerators:heat_generator",
     "mekanismgenerators:solar_generator",
-    "mekanismgenerators:solar_panel"
+    "mekanismgenerators:solar_panel",
+    "mekanismgenerators:wind_generator"
   ]
 }

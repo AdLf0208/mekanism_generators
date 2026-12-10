@@ -103,6 +103,16 @@ pub struct Tick {
     pub burned_lava: bool,
 }
 
+impl Tick {
+    /// Whether this tick makes the generator the `active` block: it burned
+    /// lava, or it produced FE from passive heat. A full buffer does neither,
+    /// so a hot-but-full generator reads inactive, as an idle one does.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.burned_lava || self.produced > 0
+    }
+}
+
 /// The inverse insulation of each of the six faces; only the bottom leaks like
 /// bare air, as `getInverseInsulation(Direction.DOWN)` makes it.
 const FACE_INVERSE_INSULATION: [f64; 6] = [
@@ -266,6 +276,19 @@ pub const LAVA_FLUID: &str = "minecraft:lava";
 #[must_use]
 pub fn is_lava(fluid: &str) -> bool {
     fluid == LAVA_FLUID
+}
+
+/// The comparator signal the lava tank answers (upstream's comparator is on
+/// the tank): zero when empty, else `1 + floor(14 x lava / capacity)`, the
+/// vanilla container scale, clamped to the tank.
+#[must_use]
+pub fn comparator_strength(lava: i32) -> i32 {
+    let lava = lava.clamp(0, LAVA_CAPACITY);
+    if lava == 0 {
+        0
+    } else {
+        1 + (14 * lava) / LAVA_CAPACITY
+    }
 }
 
 /// The lava a tank entry contributes: its amount clamped to the tank when it
@@ -589,6 +612,64 @@ mod tests {
         assert!(may_inspect(false, true, 3.0), "a player in reach");
         assert!(!may_inspect(false, true, 8.5), "out of reach");
         assert!(!may_inspect(false, false, 1.0), "another level");
+    }
+
+    #[test]
+    fn a_burning_tick_is_active_and_an_idle_one_is_not() {
+        let mut generator = HeatGenerator::new();
+        generator.accept_fuel(20_000);
+        let burning = generator.tick(plain());
+        assert!(burning.burned_lava);
+        assert!(burning.active(), "burning lava is the active state");
+
+        let idle = HeatGenerator::new().tick(plain());
+        assert!(!idle.burned_lava && idle.produced == 0);
+        assert!(!idle.active(), "an ambient, unfuelled tick is inactive");
+    }
+
+    #[test]
+    fn passive_heat_alone_is_active_but_a_full_buffer_is_not() {
+        // Six lava sides heat the capacitor without burning tank lava: the
+        // generator is producing, so it is active.
+        let mut passive = HeatGenerator::new();
+        let hot = Environment {
+            lava_sides: 6,
+            ..Environment::default()
+        };
+        let mut last = Tick::default();
+        for _ in 0..300 {
+            last = passive.tick(hot);
+        }
+        assert!(!last.burned_lava && last.produced > 0, "passive production");
+        assert!(last.active(), "producing from passive heat is active");
+
+        // A full buffer burns nothing and makes nothing: inactive even with
+        // lava in the tank.
+        let mut full = HeatGenerator::new();
+        full.energy = CAPACITY;
+        full.lava = 500;
+        let tick = full.tick(plain());
+        assert!(!tick.burned_lava && tick.produced == 0);
+        assert!(!tick.active(), "a full, idle buffer is inactive");
+    }
+
+    #[test]
+    fn the_comparator_reads_the_tank_fill_on_the_vanilla_scale() {
+        assert_eq!(comparator_strength(0), 0, "an empty tank reads zero");
+        assert_eq!(comparator_strength(-5), 0, "a negative amount is empty");
+        assert_eq!(comparator_strength(1), 1, "any lava reads at least one");
+        assert_eq!(
+            comparator_strength(7_000),
+            5,
+            "1 + floor(14 x 7000 / 24000)"
+        );
+        assert_eq!(comparator_strength(LAVA_CAPACITY / 2), 8, "half full");
+        assert_eq!(comparator_strength(LAVA_CAPACITY), 15, "full tank");
+        assert_eq!(
+            comparator_strength(LAVA_CAPACITY + 1),
+            15,
+            "an overfull reading clamps to fifteen"
+        );
     }
 
     #[test]

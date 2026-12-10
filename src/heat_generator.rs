@@ -7,15 +7,19 @@
 //! back. It has no rules of its own, so its tests pin what it *declares* (one
 //! fuel slot, an output-only buffer), that the state written to the saved
 //! compound reads back, and the exact line `/mekanismgenerators info` prints.
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+
 use mod_api::{
-    self, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent, BlockEntityTickReply,
-    BlockEntityTicksEvent, BlockPart, Compound, Direction, ENERGY, Host, HostTransaction,
-    ItemStack, LevelRef, LevelSide, ModContainer, ModEnergyBuffer, ModFluidTanks, ServerHost, Tag,
+    self, AnalogOutputEvent, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent,
+    BlockEntityTickReply, BlockEntityTicksEvent, BlockPart, Compound, Direction, ENERGY,
+    HasAnalogOutputEvent, Host, HostTransaction, ItemStack, LevelHost, LevelRef, LevelSide,
+    ModContainer, ModEnergyBuffer, ModFluidTanks, NeighbourUpdate, ServerHost, Tag,
 };
 
 use crate::runtime::{
     AMBIENT_TEMPERATURE, CAPACITY, Environment, HEAT_CAPACITY, HeatGenerator, LAVA_CAPACITY,
-    LAVA_FLUID, MAX_OUTPUT, lava_in,
+    LAVA_FLUID, MAX_OUTPUT, comparator_strength, lava_in,
 };
 
 /// The slice's one block; the block entity type declared for it carries the
@@ -37,8 +41,15 @@ const NETHER: &str = "minecraft:the_nether";
 /// The fuel slot (upstream's `fuelSlot`; the energy slot is not ported).
 const FUEL_SLOT: usize = 0;
 
-/// How many slots the generator's container has.
-const SLOTS: usize = 1;
+/// How many slots the generator's container has: the vanilla furnace menu's
+/// three (input, fuel, result), of which only slot 0 — the menu's input
+/// slot — is the fuel slot automation and the tick reach. The engine drops
+/// a declared menu whose slot count differs from the container's, and no
+/// one-slot vanilla menu exists, so the container declares the furnace
+/// menu's three exactly as the parent `mekanism` smelter/chamber do; slots
+/// 1 and 2 are inert menu slots here (upstream's GUI has an energy slot in
+/// the second, which this port does not draw).
+const SLOTS: usize = 3;
 
 /// The block entity type declared for the generator, built in `Hooks::register`.
 pub(crate) fn declare(registrar: &mut dyn mod_api::Registrar) -> mod_api::BlockEntityTypeKey {
@@ -48,7 +59,15 @@ pub(crate) fn declare(registrar: &mut dyn mod_api::Registrar) -> mod_api::BlockE
         .build()
 }
 
-/// The generator's container: one fuel slot every face reaches, no menu
+/// The vanilla menu the fuel slot shows in when the block is used: the
+/// furnace menu (the engine's `MOD_MENUS` set), whose first slot is this
+/// container's fuel slot. Upstream's own screen (fuel/energy slots and the
+/// lava gauge) is a custom screen this port does not draw; the slot itself
+/// is the same entity slot automation and the menu write to, so coal
+/// inserted through the menu is consumed by the same fuel rule.
+pub(crate) const MENU: &str = "minecraft:furnace";
+
+/// The generator's container: one fuel slot every face reaches
 /// (`native_block_entity_container`'s `ModContainer` at the retired pin).
 pub(crate) fn container() -> ModContainer {
     ModContainer {
@@ -56,7 +75,7 @@ pub(crate) fn container() -> ModContainer {
         faces: std::array::from_fn(|_| vec![FUEL_SLOT]),
         inputs: vec![FUEL_SLOT],
         outputs: vec![FUEL_SLOT],
-        menu: None,
+        menu: Some(MENU.to_owned()),
     }
 }
 
@@ -356,11 +375,75 @@ fn to_u32(amount: i32) -> u32 {
     u32::try_from(amount.max(0)).unwrap_or(0)
 }
 
+/// The last comparator strength each generator reported, keyed by dimension
+/// id and position. The pin's `analog_output` hook gets a `&dyn LevelHost`,
+/// which cannot resolve a block entity from a position, so the generator's
+/// own tick mirrors the strength here (the actuallyadditions / ironfurnaces
+/// pattern) and the Part reads the mirror. A change is published with one
+/// `OutputSignal` neighbour update; an equal value costs nothing.
+type SignalCache = HashMap<(String, [i32; 3]), i32>;
+
+static SIGNALS: LazyLock<Mutex<SignalCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn signals() -> MutexGuard<'static, SignalCache> {
+    SIGNALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The mirrored strength at `pos` in `dimension`, or 0 for a generator that
+/// has not ticked here yet.
+fn signal_at(dimension: &str, pos: [i32; 3]) -> i32 {
+    signals()
+        .get(&(dimension.to_owned(), pos))
+        .copied()
+        .unwrap_or(0)
+        .clamp(0, 15)
+}
+
+/// Recompute the tank's comparator strength, mirror it, and wake the
+/// neighbours when it changes, so a comparator beside the generator re-reads
+/// it. Called once per tick with the tick's final lava amount.
+fn publish_signal(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], lava: i32) {
+    let strength = comparator_strength(lava);
+    let changed = signals().insert((host.dimension().to_owned(), pos), strength) != Some(strength);
+    if changed && let Some(state) = level.block_state(&*host, pos) {
+        let _ = level.update_neighbors(host, pos, state, NeighbourUpdate::OutputSignal);
+    }
+}
+
+/// `TileEntityGenerator.setActive`: the block state's `active` property
+/// follows whether this tick burned lava or made FE (`Tick::active`). The
+/// property write is a no-op when it already holds the value, so it needs no
+/// read first, and it keeps the block entity (unlike a `set_block`).
+fn sync_active(host: &mut dyn ServerHost, pos: [i32; 3], active: bool) {
+    let _ = host.set_block_property(pos, "active", if active { "true" } else { "false" });
+}
+
 /// The generator's behaviour: a block entity, ticked on the server.
 pub(crate) struct HeatGeneratorPart;
 
 #[mod_api::horizon_part]
-impl BlockPart for HeatGeneratorPart {}
+impl BlockPart for HeatGeneratorPart {
+    /// `BlockBehaviour.hasAnalogOutputSignal`: upstream's heat generator
+    /// block declares a comparator output (on its lava tank).
+    fn has_analog_output(&self, level: &dyn LevelHost, event: &mut HasAnalogOutputEvent) {
+        if level.state_block(event.state) == Some(GENERATOR) {
+            event.output = true;
+        }
+    }
+
+    /// `BlockState.getAnalogOutputSignal`: the tank strength the tick last
+    /// mirrored for this position.
+    fn analog_output(&self, level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
+        if level.state_block(event.state) == Some(GENERATOR) {
+            event.output = signal_at(
+                event.dimension.key().id(),
+                [event.pos.x, event.pos.y, event.pos.z],
+            );
+        }
+    }
+}
 
 #[mod_api::horizon_part]
 impl BlockEntityPart for HeatGeneratorPart {
@@ -411,6 +494,10 @@ impl BlockEntityPart for HeatGeneratorPart {
         // Upstream emits after the generator's own update, into the front side.
         if let Some(level) = level {
             emit_front(host, level, pos, &mut state);
+            // The block mirrors this tick: its `active` state, and the tank
+            // strength a comparator reads.
+            sync_active(host, pos, tick.active());
+            publish_signal(host, level, pos, state.lava);
         }
         write(&mut saved, &state, tick.produced, tick.burned_lava);
         if let Tag::Compound(nbt) = saved {
@@ -427,17 +514,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_fuel_slot_is_the_only_slot_and_every_face_reaches_it() {
+    fn the_fuel_slot_is_slot_zero_of_the_furnaces_three_and_every_face_reaches_it() {
         let container = container();
-        assert_eq!(container.slots, SLOTS, "one fuel slot");
+        assert_eq!(
+            container.slots, SLOTS,
+            "the furnace menu's three slots: the engine drops a menu whose \
+             slot count differs from the container's, and no one-slot \
+             vanilla menu exists"
+        );
         assert_eq!(container.inputs, vec![FUEL_SLOT], "fuel may be inserted");
         assert_eq!(container.outputs, vec![FUEL_SLOT], "and taken back out");
         assert_eq!(
             container.faces,
             std::array::from_fn(|_| vec![FUEL_SLOT]),
-            "automation reaches the slot from every face: there is no side configuration"
+            "automation reaches the fuel slot from every face: there is no \
+             side configuration, and the other two menu slots are inert"
         );
-        assert_eq!(container.menu, None, "no GUI in this slice");
+        assert_eq!(
+            container.menu,
+            Some(MENU.to_owned()),
+            "the fuel slot shows in the vanilla furnace menu when the block is used"
+        );
+        assert_eq!(MENU, "minecraft:furnace", "the parent mekanism shape");
     }
 
     #[test]

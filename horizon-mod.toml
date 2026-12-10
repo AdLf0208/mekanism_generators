@@ -1,6 +1,6 @@
 id = "mekanismgenerators"
 name = "Mekanism: Generators"
-version = "0.2.3"
+version = "0.2.4"
 description = """A port of Mekanism: Generators for Horizon, slice 1: the Heat Generator. One block
 whose fuel slot turns burnable items into lava, a 24,000 mB lava tank, a heat capacitor fed by the
 burning lava, the lava beside it and an ultrawarm dimension, and a 160,000 FE buffer filled by the
@@ -10,8 +10,11 @@ the Nether). The buffer is a real block energy capability another mod's cable ca
 It emits that buffer from its `facing` side at up to 1,020 FE/t into an acceptor
 (a cable or an energy cube beside it). Its lava tank is a real fluid capability
 (`horizon:fluids`, 24,000 mB, lava only): a pump or pipe beside it fills the tank, and the
-generator then burns that lava with no fuel in the slot. Not yet ported: the other
-generators, the reactors and turbine, the GUI and the `active` model."""
+generator then burns that lava with no fuel in the slot. Its block state carries an
+`active` property that follows burning/producing, a comparator reads the lava tank's
+fill, and using the block opens a vanilla menu on the fuel slot (coal put in there is
+consumed by the same fuel rule). Not yet ported: the other generators, the reactors
+and turbine, upstream's custom GUI screen and the `active` model."""
 authors = ["Aidan C. Brady", "AdLf0208"]
 license = "MIT"
 homepage = "https://github.com/AdLf0208/mekanismgenerators"

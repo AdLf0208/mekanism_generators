@@ -37,6 +37,19 @@
 #    empty fuel slot and its `temp` climbs above 300.0 K as it burns that lava;
 #    before the pump arrives the same generator reads `lava 0`, `temp 300.0 K`.
 #    The game must also carry `rangedpumps`. `SELFTEST=tank` inverts this leg.
+#  - **the `active` block state follows burning**: idle generators read
+#    `active=false` in `ctl block`'s state string, a burning one (hopper-fed
+#    or pump-fed, fuel slot empty) reads `active=true`;
+#  - **a comparator reads the lava tank**: a vanilla comparator facing the
+#    pump-fed generator and a redstone wire behind it read the tank fill on
+#    the vanilla scale (`0` empty, else `1 + floor(14 x lava / 24000)`);
+#    the same rig on plain stone reads 0. `SELFTEST=gap4` flips the
+#    pump-burning `active` assertion (it must FAIL);
+#  - **the menu**: using a fresh generator opens its declared vanilla menu
+#    (`ctl interact` → `screen == "container"`), and coal clicked from the
+#    player's inventory into the menu's fuel slot is consumed by the fuel
+#    rule (lava > 0, burning, fuel empty). This leg relaunches `--offscreen`
+#    because `ctl click-slot` needs a renderer.
 #  - **the front face emits**: with a `mekanism:basic_energy_cube` (a storage
 #    block that takes FE and never pulls) on the generator's `facing` side, the
 #    cube is charged at the generator's own rate (~112 FE/t) while the generator
@@ -174,6 +187,17 @@ lava_of() { sed -nE 's/.*lava ([0-9]+)\/[0-9]+ mB.*/\1/p' <<<"$1"; }
 temp_of() { sed -nE 's/.*temp ([0-9.]+) K.*/\1/p' <<<"$1"; }
 produced_of() { sed -nE 's/.*producing ([0-9]+) FE\/t.*/\1/p' <<<"$1"; }
 burning_of() { sed -nE 's/.*burning (true|false).*/\1/p' <<<"$1"; }
+# The full block-state string `ctl block` reports (id plus every property).
+block_state_of() { ctl block "$1" "$2" "$3" | jq -r '.state // .name // .block // empty'; }
+# The `active` property of that state string.
+active_of() { block_state_of "$1" "$2" "$3" | sed -nE 's/.*active=(true|false).*/\1/p'; }
+# The parsed power of a redstone wire (the readable signal behind a comparator).
+comparator_power() { block_state_of "$1" "$2" "$3" | sed -nE 's/.*power=([0-9]+).*/\1/p'; }
+# The tank comparator formula on the vanilla scale: 0 empty, else 1 + 14*lava/24000.
+expected_signal() {
+    local lava=$1
+    if [ "${lava:-0}" -le 0 ]; then echo 0; else echo $((1 + 14 * lava / 24000)); fi
+}
 
 launch() { # launch WORLD DIRECTORY GAME
     local world=${1:-$WORLD} dir=${2:-$SCRATCH} game=${3:-$GAME}
@@ -195,6 +219,26 @@ launch() { # launch WORLD DIRECTORY GAME
 }
 
 stop_game() { ctl quit >/dev/null 2>&1 || true; sleep 2; }
+
+# The menu leg's launch: `--offscreen` instead of `--headless`, because
+# `ctl click-slot` needs the rendered screen layout ("no renderer yet"
+# under headless). Same world, so the arena and generators persist.
+launch_offscreen() {
+    local attempt
+    for attempt in 1 2 3; do
+        rm -f "$SOCK"
+        if "$CTL" --socket "$SOCK" launch --game "$GAME" --world "$WORLD" --seed 20261105 \
+                --creative --offscreen --wait --resources "$RES" \
+                >/dev/null 2>>"$SCRATCH/game-stderr.log"; then
+            ctl wait-ready 120 >/dev/null
+            ctl wait 40 >/dev/null
+            return 0
+        fi
+        echo "  (offscreen launch attempt $attempt did not come up; waiting for the world lock)"
+        sleep 10
+    done
+    fail "the game did not launch offscreen"
+}
 
 # A stone floor at y=99 with clear air above, in the Overworld, and the player
 # standing on it at (0.5, 100, 3.5).
@@ -293,6 +337,13 @@ if [ "$SELFTEST" = 1 ]; then
     [ "$(energy_of "$line")" != 0 ] || fail "SELFTEST flipped: the unfuelled generator made no FE, as it should"
 fi
 expect_info 0 100 4 "0/160000 FE, lava 0/24000 mB, temp 300.0 K"
+echo "== the active block state: idle generators read inactive =="
+state1=$(block_state_of 0 100 0)
+state2=$(block_state_of 0 100 4)
+echo "  gen1 state: $state1"
+echo "  gen2 state: $state2"
+[ "$(active_of 0 100 0)" != true ] || fail "an unfuelled generator reads active=true: $state1"
+[ "$(active_of 0 100 4)" != true ] || fail "the unfuelled control reads active=true: $state2"
 
 echo "== coal through a hopper becomes lava and the generator burns it =="
 # The agent's `container` cannot see a native mod block entity's slots at this
@@ -323,6 +374,9 @@ produced=$(produced_of "$line")
 echo "  energy $energy FE, lava $lava_now mB, producing $produced FE/t"
 [ "${energy:-0}" -gt 25000 ] || fail "300 fuelled ticks made only ${energy:-0} FE: $line"
 [ "$produced" = 112 ] || fail "the generator should settle at 112 FE/t, got $produced: $line"
+state1=$(block_state_of 0 100 0)
+echo "  gen1 state while burning: $state1"
+[ "$(active_of 0 100 0)" = true ] || fail "a burning generator does not read active=true: $state1"
 # A hopper feeding one item at a time keeps the tank nearly empty: the fuel is
 # consumed as fast as it arrives, which is the consumption this pins.
 [ "$lava_now" -lt 1000 ] || fail "the fuel was not consumed: $line"
@@ -452,6 +506,39 @@ echo "  pump, later: $later_line"
 awk -v t="$(temp_of "$later_line")" 'BEGIN { exit !(t > 300.0) }' \
     || fail "the tank filled but the generator stayed at ambient: $later_line"
 
+echo "== the active block state: pump-burning reads active with an empty fuel slot =="
+state2=$(block_state_of 0 100 4)
+gen2_active=$(active_of 0 100 4)
+echo "  gen2 state while pump-burning: $state2"
+if [ "$SELFTEST" = gap4 ]; then
+    [ "$gen2_active" = false ] \
+        || fail "SELFTEST=gap4 flipped: gen2 reads active=$gen2_active while burning (the real assertion), so the flipped 'inactive' expectation fails as required"
+fi
+[ "$gen2_active" = true ] \
+    || fail "the pump-burning generator does not read active=true: $state2 ($later_line)"
+
+echo "== a comparator reads the lava tank =="
+# Comparator facing east at (-1,100,4) reads gen2; its output wire is the
+# cell west of it. The stone rig at z=8 is the differential.
+ctl command "setblock -1 100 4 minecraft:comparator[facing=east]" >/dev/null
+ctl command "setblock -2 100 4 minecraft:redstone_wire" >/dev/null
+ctl command "setblock 0 100 8 minecraft:stone" >/dev/null
+ctl command "setblock 1 100 8 minecraft:comparator[facing=west]" >/dev/null
+ctl command "setblock 2 100 8 minecraft:redstone_wire" >/dev/null
+ctl wait 20
+comp_line=$(info 0 100 4)
+comp_lava=$(lava_of "$comp_line")
+want=$(expected_signal "$comp_lava")
+got=$(comparator_power -2 100 4)
+stone_got=$(comparator_power 2 100 8)
+echo "  gen2: $comp_line"
+echo "  comparator wire states: gen=$(block_state_of -2 100 4) stone=$(block_state_of 2 100 8)"
+echo "  parsed signals: tank=$got (formula from lava ${comp_lava} mB says $want), stone=$stone_got"
+[ "$stone_got" = 0 ] || fail "a comparator reading plain stone reads $stone_got"
+[ "${want:-0}" -ge 1 ] || fail "the tank is not filled enough for the comparator leg: $comp_line"
+diff=$((got - want)); [ "$diff" -lt 0 ] && diff=$((-diff))
+[ "$diff" -le 1 ] || fail "the comparator reads $got but lava $comp_lava mB says $want: $comp_line"
+
 echo "== control: a full buffer produces no FE and burns nothing =="
 set_energy 0 100 0 160000
 ctl wait 20
@@ -499,8 +586,52 @@ after_lava=$(lava_of "$after_line")
 [ "$after_lava" -le "$before_lava" ] || fail "the saved lava was lost: $before_lava -> $after_lava"
 echo "  (the saved compound survives: FE $before_energy -> $after_energy, lava $before_lava -> $after_lava)"
 
+echo "== the menu: coal inserted through the block's menu is consumed by the fuel rule =="
+# A fresh third generator, so the only coal it ever sees arrives through its
+# menu. Relaunched --offscreen: click-slot needs a renderer (see the header).
+stop_game
+launch_offscreen
+ctl command "execute in minecraft:overworld run tp @s 0.5 100 3.5" >/dev/null
+ctl wait 20 >/dev/null
+place 4 100 4 "$GENERATOR"
+ctl give minecraft:coal 5 >/dev/null
+ctl wait 6
+ctl command "execute in minecraft:overworld run tp @s 4.5 100 5.5" >/dev/null
+ctl wait 6
+state=$(ctl interact 4 100 4)
+echo "  interact(4,100,4): $state"
+jq -e '.ok == true and .screen == "container"' <<<"$state" >/dev/null \
+    || fail "using the generator did not open its container menu: $state"
+ctl wait 6
+screen=$(ctl screen)
+echo "  screen slots: $(jq -c '[.slots[] | {slot, item, count}]' <<<"$screen" 2>/dev/null || echo "$screen")"
+coal_slot=$(jq -r '[.slots[] | select(.item == "minecraft:coal")] | .[0].slot // empty' <<<"$screen")
+cslot=$(jq -r '[.slots[].slot | select(. >= 300)] | .[0] // empty' <<<"$screen")
+[ -n "$cslot" ] || cslot=$(jq -r '[.slots[].slot | select(. < 9)] | .[0] // empty' <<<"$screen")
+echo "  menu slots: coal at $coal_slot, first container slot at $cslot"
+[ -n "$coal_slot" ] || fail "the open menu shows no coal in the player's slots: $screen"
+[ -n "$cslot" ] || fail "the open menu shows no container slot: $screen"
+ctl click-slot "$coal_slot" >/dev/null || fail "click-slot $coal_slot (pick up coal) was refused"
+ctl wait 4
+ctl click-slot "$cslot" >/dev/null || fail "click-slot $cslot (put coal in the menu) was refused"
+ctl wait 6
+ctl close >/dev/null 2>&1 || true
+ctl wait 24
+menu_line=$(info 4 100 4)
+echo "  menu-fed generator: $menu_line"
+case "$menu_line" in
+    *"fuel empty"*) ;;
+    *) fail "coal put in through the menu was not consumed by the fuel rule: $menu_line" ;;
+esac
+[ "$(lava_of "$menu_line")" -gt 0 ] || fail "menu coal made no lava: $menu_line"
+[ "$(burning_of "$menu_line")" = true ] || fail "menu coal did not start burning: $menu_line"
+state3=$(block_state_of 4 100 4)
+echo "  gen3 state after menu coal: $state3"
+[ "$(active_of 4 100 4)" = true ] \
+    || fail "the menu-fed generator does not read active=true: $state3"
+
 if [ "$SELFTEST" = 1 ]; then
     echo "SELFTEST finished without failing (this is a bug in the test)"
     exit 1
 fi
-echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, a pump beside an unfuelled generator fills its lava tank through the fluid capability so the lava rises and the temp climbs above 300.0 K with an empty fuel slot while the same generator without the pump stays at lava 0 and 300.0 K, and the FE, lava and heat survive a save and relaunch"
+echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, a pump beside an unfuelled generator fills its lava tank through the fluid capability so the lava rises and the temp climbs above 300.0 K with an empty fuel slot while the same generator without the pump stays at lava 0 and 300.0 K, idle generators read active=false and burning ones (hopper-fed and pump-fed with an empty fuel slot) read active=true in their block state, a comparator beside the pump-fed generator reads its tank fill on the vanilla scale while stone reads 0, coal clicked into a fresh generator through its opened menu is consumed into lava with burning true and active=true, and the FE, lava and heat survive a save and relaunch"

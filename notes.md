@@ -997,21 +997,170 @@ fill-from-neighbours behaviour match `lavaTank` at the tag read.
 4. Everything else from §"Deviations and gaps (slice 1)" is unchanged (GUI, `active`,
    comparator, geometry, the other generators, reactors, turbine).
 
+## Slice 4 — `active` state, comparator, menu (version 0.2.4, 2026-12-10)
+
+Pin **Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. This closes gap 4 of
+§"Deviations and gaps (slice 1)" (§3 GUI/menu, §4 `active`, §8 comparator) at the
+measurable core; upstream's custom GUI screen, the `active` model/light/particles
+and the custom shape stay open (below).
+
+### Surfaces measured first (pin `surface.json`, all present — nothing blocked)
+
+| Sub-family | Surface | Verdict |
+|---|---|---|
+| (a) block-state property | `handle:LevelRef::block_state`, `handle:LevelRef::block_property`, `handle:BlockState::with/property`, `trait:LevelWriteHost::set_block_property` (`host.set_block_property(pos, key, value)`) | **present** — the tick writes `active` each tick; the write is a no-op when unchanged and keeps the block entity |
+| (b) comparator | `hook:has_analog_output` + `hook:analog_output` (BlockPart methods), `NeighbourUpdate::OutputSignal` | **present** — the tick mirrors the strength in a static cache and publishes an `OutputSignal` update on change (the actuallyadditions/ironfurnaces pattern), because `analog_output` gets only a `&dyn LevelHost` |
+| (c) menu | `type:ModContainer.menu: Option<String>` naming a `MOD_MENUS` vanilla menu; `trait:MenusRegistrar`/`MenuPart` for custom menu types | **present** — with one measured constraint below |
+
+The constraint (found by probe, `probe-gap4-menu.log`): the engine filters a
+declared menu out unless its slot count equals the container's
+(`native_containers`: `size == n`), and no one-slot vanilla menu exists. So the
+container declares the furnace menu's **three** slots exactly as the parent
+`mekanism` smelter/chamber do (`menu: Some("minecraft:furnace")`, slots 0/1/2);
+only slot 0 — the menu's input slot — is the fuel slot, every face reaches only
+slot 0, and slots 1–2 are inert here (upstream's second GUI slot is its energy
+slot, not drawn). A `generic_9x1` declaration on the old one-slot container was
+silently dropped by that filter and using the block opened nothing (first
+in-game run, `EXIT:1` at the menu leg).
+
+### Upstream rule → the code
+
+| Upstream (`TileEntityHeatGenerator`/`GeneratorsBlocks`, tag read in FINDINGS) | This port |
+|---|---|
+| horizontal `facing` plus an `active` state (light 13) | the barrel template keeps `facing`/`open`; `state_properties.active` (boolean, default `false`) is declared beside it and the blockstate covers `facing × open × active`, both active values on the carried idle model |
+| active follows the generator working (`setActive`) | `runtime::Tick::active()` = burned lava or produced FE this tick; the tick writes it via `set_block_property` every tick |
+| "a comparator on the tank" | `runtime::comparator_strength(lava)` = 0 empty, else `1 + floor(14 × lava / 24000)` (the vanilla container scale); `BlockPart::has_analog_output`/`analog_output` answer it from the tick's mirror |
+| GUI (fuel slot, energy slot, lava gauge) | the declared container opens the **vanilla furnace menu** on use (barrel template); slot 300 is entity slot 0, the same slot automation and the tick use. Upstream's custom screen is not drawn |
+
+### Red → green
+
+1. **Unit red** (`sdk-gap4-red.log`, exit 101): the three new runtime tests
+   (`a_burning_tick_is_active_and_an_idle_one_is_not`,
+   `passive_heat_alone_is_active_but_a_full_buffer_is_not`,
+   `the_comparator_reads_the_tank_fill_on_the_vanilla_scale`) plus the menu
+   declaration expectation did not compile/pass (`comparator_strength`/`Tick::active`
+   missing). Implemented both in `runtime.rs`; 35 tests green after.
+2. **Menu red in game** (first default run): with `generic_9x1` on a one-slot
+   container, `ctl interact` answered `screen:"playing"` — the engine's
+   slot-count filter above. Probe (`probe-gap4-menu*.log`) isolated it: empty
+   hand made no difference; the three-slot furnace declaration opens
+   `screen:"container"` with slots 300/301/302 showing.
+3. **Green**: default run `PASS` + `EXIT:0` (`e2e-gap4-default.log`);
+   `SELFTEST=gap4` flips the pump-burning active assertion and fails as
+   required (`e2e-gap4-selftest.log`, `FAIL … EXIT:1`).
+
+### Ladder (all through `ports/tools/build-slot.sh`, from inside the port, `BUILD_LOCAL` unset)
+
+| Step | Command | Result | Evidence |
+|---|---|---|---|
+| unit red | `cargo test --offline` | exit 101, `comparator_strength`/`active` missing | `sdk-gap4-red.log` |
+| unit tests | `cargo test --offline` | **35 passed**, 0 failed, exit 0 | `sdk-gap4-test.log` |
+| lints | `cargo clippy --all-targets --offline -- -D warnings` | exit 0, 0 warnings | `sdk-gap4-clippy.log` |
+| format | `cargo fmt --check` | clean, exit 0 | `sdk-gap4-fmt.log` |
+| build ×2 | `rm -f Cargo.lock` + `cargo horizon-mod build` | byte-identical (`cmp` exit 0) | `sdk-gap4-build.log` |
+| registry check | `cargo horizon-mod check mekanismgenerators.hmod` (`HORIZON_SDK_BASE` at the pin's channel) | `0.2.4 (native-mod, format native-1/11cd443…/e59da90…, for 26.3)`, **40,227 B**, exit 0 | `sdk-gap4-check.log` |
+| fits | `cargo horizon-mod fits … --build 11cd4438…` | `11cd443  made for`, exit 0 | `sdk-gap4-fits.log` |
+| launcher game | `tools/build-game.sh build` (this package + `mekanism` + staged `rangedpumps` re-pinned in staging only) | `native-11cd443-b910a09520b5`, exit 0 | `mekanismgenerators-e2e/build-game-gap4.log` |
+| in-game | `build-slot.sh e2e -- … -- tools/e2e.sh` | `PASS` + `EXIT:0` | `mekanismgenerators-e2e/e2e-gap4-default.log` |
+| fail-capable | `SELFTEST=gap4` | `FAIL` + `EXIT:1` | `mekanismgenerators-e2e/e2e-gap4-selftest.log` |
+
+**Package:** `mekanismgenerators.hmod` **40,227 B**, SHA-256
+`c4d521a9ceac3b2fa7d4a05d089a04c6b256f5c3273024806382abe8edc9d405` (a copy with its
+hash is in `ports/_shared/evidence/mekanismgenerators/`). Changed from 0.2.3
+(`a0b5c860…`): new `active` property and blockstate variants, comparator, menu.
+
+### The in-game check (quoted from `e2e-gap4-default.log`)
+
+```
+  gen1 state: mekanismgenerators:heat_generator[active=false,facing=north,open=false]
+  gen2 state: mekanismgenerators:heat_generator[active=false,facing=north,open=false]
+  gen1 state while burning: mekanismgenerators:heat_generator[active=true,facing=north,open=false]
+  gen2 state while pump-burning: mekanismgenerators:heat_generator[active=true,facing=north,open=false]
+  parsed signals: tank=4 (formula from lava 6880 mB says 5), stone=0
+  interact(4,100,4): {"block":{…},"ok":true,"screen":"container"}
+  menu slots: coal at 0, first container slot at 300
+  menu-fed generator: mekanismgenerators:heat_generator at 4,100,4: 1281/160000 FE, lava 100/24000 mB, temp 596.4 K, producing 79 FE/t, burning true, facing north, fuel empty, t=2061
+  gen3 state after menu coal: mekanismgenerators:heat_generator[active=true,facing=north,open=false]
+PASS: … idle generators read active=false and burning ones (hopper-fed and pump-fed
+with an empty fuel slot) read active=true in their block state, a comparator beside
+the pump-fed generator reads its tank fill on the vanilla scale while stone reads 0,
+coal clicked into a fresh generator through its opened menu is consumed into lava
+with burning true and active=true, and the FE, lava and heat survive a save and relaunch
+EXIT:0
+```
+
+What it proves:
+
+- **active**: idle generators read `active=false`; the hopper-fed generator and
+  the pump-fed generator (fuel slot empty, `burning true`) read `active=true` —
+  all parsed from `ctl block`'s `.state`, not from the harness command.
+- **comparator**: a vanilla comparator facing the pump-fed generator drove its
+  output wire to **power 4–5** (formula from the tank reads 5 at ~6,880 mB; the
+  ±1 the leg allows is the lava burned between the linked reads), while the same
+  rig on plain stone read **0**. The gap-2 pump differential stayed green in the
+  same run (tank rose while the pump supplied it, on the way to the readings
+  above).
+- **menu**: using a fresh third generator opened its container
+  (`screen == "container"`, slots 300/301/302); 5 coal clicked from slot 0 (the
+  player's hotbar) into menu slot 300 was consumed by the fuel rule — reading
+  back `fuel empty`, `lava 100/24000 mB`, `temp 596.4 K`, `burning true` and
+  `active=true`, on a generator that had never seen fuel any other way. The leg
+  relaunches `--offscreen` because `ctl click-slot` needs a renderer.
+
+### Coverage after this slice
+
+| Family (jar) | State | Where |
+|---|---|---|
+| fuel slot → lava, capacitor, Carnot, FE buffer + front-face emission, fluid tank capability | `tested` | slices 1–3 legs, still green in this run (incl. the gap-2 pump differential) |
+| **`active` block state** (idle/burning, parsed `ctl block`) | `tested` | this leg: idle `active=false`, hopper- and pump-burning `active=true`, `SELFTEST=gap4` invert |
+| **comparator on the tank** | `tested` | this leg: wire power 4–5 at ~6.9k mB (formula 5) vs 0 on stone |
+| **menu** (declared vanilla menu opens; menu-inserted coal consumed) | `tested` | this leg: `interact` → `screen:"container"`, click-slot coal → lava/burning/active on a fresh generator |
+| `/mekanismgenerators info` / `energy` | `tested` | every step asserts the parsed line |
+| block, item, pickaxe tag, creative tab | `tested` | placement + `Unknown block type` control |
+| the carried recipe (`heat_generator.json`) | `blocked(no c:ingots/osmium provider)` | unchanged; not claimed |
+| custom GUI screen (gauge/energy slot drawing), `active` model + light 13 + particles/sound, custom shape, side configuration | `not ported` | gaps below |
+| the other generators, reactors, turbine, suit modules | `not ported` | §"Deviations and gaps" 11 |
+
+No upstream defect was found in this family: the comparator is on the tank, the
+`active` state follows working, and the GUI's fuel slot is the slot the tick
+consumes from — all as FINDINGS recorded. The one engine constraint found
+(menu slot count must equal container slots) is a pin behaviour, worked around
+with the parent `mekanism` shape and recorded above, not an upstream defect.
+
+### Gaps after slice 4
+
+1. **Custom GUI screen not drawn**: the menu is the vanilla furnace menu (fuel
+   in its input slot, two inert slots), not upstream's screen with the lava
+   gauge and energy slot. A content menu type + `native_screen` drawing is the
+   known shape (botanypots/ironfurnaces pattern) if a later slice wants it.
+2. **`active` model/light/particles/sound absent**: the state exists and
+   flips, but both values render the idle model, and there is no light 13,
+   smoke/flame particles or hum. The active model is jar content (MIT) that a
+   later slice can carry like the idle one.
+3. **Custom shape and side configuration** unchanged (deviations 5–6): full-cube
+   collision, every face reaches the fuel slot/tank/buffer except the front-only
+   FE push.
+4. **Breaking the block still loses FE/lava/heat** (deviation 9) and the recipe
+   stays `blocked(no c:ingots/osmium provider)`.
+5. Everything else from §"Deviations and gaps (slice 1)" is unchanged (other
+   generators, reactors, turbine, suit modules, ambient-temperature gap).
+
 ## Next slice
 
-The next family in the port's own gap list is **gap 4, GUI/menu + the `active` block
-state and comparator** (§"Deviations and gaps" 3, 4 and 8; "Next slices" 4). It fits
-the tier as a **machines** feature (`block_entity_container` already declares the fuel
-slot; this adds its menu and the `active` state the carried model already names), and
-it is provable in game on the same two/three-mod launcher build: with the pump filling
-the tank and the generator burning (`burning true`, temp 675.5 K) but the fuel slot
-empty, `ctl block 0 100 4` must report the block in its **active** state (and the
-relaunch leg must still read back FE/lava/heat), while the same generator at ambient
-with an empty tank reads the idle state; the menu leg asserts a coal inserted through
-the menu's slot is consumed by the existing fuel rule. The recipe family stays
-`blocked(no c:ingots/osmium provider)`.
-
-(The gap-2 paragraph this replaces — *"upstream's `lavaTank` is an `IFluidHandler`, so
-today a pipe can neither fill it nor read it…"* — is closed by slice 3 above.)
+The next family in the port's own order ("Next slices" 2) is **the Solar
+Generator** — the mod's next generator, same `TileEntityGenerator` shape with a
+sun-exposure fuel rule instead of a fuel slot. It fits the tier as a **machines**
+feature (block entity, FE buffer, tick and the `active`/comparator/menu shapes
+this slice established), and it is provable in game on the same three-mod
+launcher build: with the world time set to day and clear weather, the parsed
+`/mekanismgenerators info` line for a placed solar generator must report
+`producing > 0` with `active=true` and no fuel, at night it must report
+`producing 0` / `active=false`, and a shaded control (same generator under a
+solid roof, or below the arena floor) must stay at 0 in daytime — the jar's
+exact rates and sky conditions to be read from the tag first, not assumed. The
+heat-generator remainder (custom screen drawing, `active` model/light,
+break-state carry-over) and the recipe family
+(`blocked(no c:ingots/osmium provider)`) stay open behind it.
 
 Skills: superpowers/using-superpowers,brainstorming,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices

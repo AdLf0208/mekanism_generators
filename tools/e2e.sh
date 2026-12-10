@@ -50,6 +50,12 @@
 #    player's inventory into the menu's fuel slot is consumed by the fuel
 #    rule (lava > 0, burning, fuel empty). This leg relaunches `--offscreen`
 #    because `ctl click-slot` needs a renderer.
+#  - **the Solar Generator follows the sun**: at a clear noon an unfuelled
+#    solar generator produces the jar's exact FE/t for that tick (parsed
+#    `producing`, `peak` and `day` recomputed through
+#    `trunc(50 x brightness x peak)`) and reads `active=true`; at night it
+#    produces 0 / `active=false`; a shaded twin under a stone roof makes
+#    nothing in daytime. `SELFTEST=solar` inverts the noon assertion.
 #  - **the front face emits**: with a `mekanism:basic_energy_cube` (a storage
 #    block that takes FE and never pulls) on the generator's `facing` side, the
 #    cube is charged at the generator's own rate (~112 FE/t) while the generator
@@ -186,6 +192,23 @@ energy_of() { sed -nE 's/.* at [-0-9]+,[-0-9]+,[-0-9]+: ([0-9]+)\/[0-9]+ FE.*/\1
 lava_of() { sed -nE 's/.*lava ([0-9]+)\/[0-9]+ mB.*/\1/p' <<<"$1"; }
 temp_of() { sed -nE 's/.*temp ([0-9.]+) K.*/\1/p' <<<"$1"; }
 produced_of() { sed -nE 's/.*producing ([0-9]+) FE\/t.*/\1/p' <<<"$1"; }
+sees_of() { sed -nE 's/.*sees_sun (true|false).*/\1/p' <<<"$1"; }
+peak_of() { sed -nE 's/.*peak ([0-9.]+),.*/\1/p' <<<"$1"; }
+day_of() { sed -nE 's/.* day ([0-9]+),.*/\1/p' <<<"$1"; }
+# The jar's solar production for one tick, recomputed from the info line's
+# parsed `peak` and `day`: trunc(50 * sunBrightness(day) * peak), sun
+# brightness per WorldUtils.getSunBrightness (partial tick 1.0, clear sky).
+expected_solar() { # expected_solar DAY PEAK
+    python3 - "$1" "$2" <<'PY'
+import math, sys
+day, peak = int(sys.argv[1]), float(sys.argv[2])
+f = ((day + 1) % 24000) / 24000.0 - 0.25
+if f < 0: f += 1.0
+b = 1.0 - (math.cos(f * 2 * math.pi) * 2.0 + 0.2)
+b = min(1.0, max(0.0, b)); b = 1.0 - b
+print(int(50 * (b * 0.8 + 0.2) * peak))
+PY
+}
 burning_of() { sed -nE 's/.*burning (true|false).*/\1/p' <<<"$1"; }
 # The full block-state string `ctl block` reports (id plus every property).
 block_state_of() { ctl block "$1" "$2" "$3" | jq -r '.state // .name // .block // empty'; }
@@ -283,12 +306,16 @@ control_leg() {
         launch "$CONTROL_WORLD" "$dir" "$PLAIN_GAME"
         arena
         ctl command "setblock 0 100 0 $GENERATOR" >/dev/null || true
+        ctl command "setblock 0 100 1 mekanismgenerators:solar_generator" >/dev/null || true
         ctl give "$GENERATOR" 1 >/dev/null 2>&1 || true
         ctl wait 6
         local placed
         placed=$(ctl block 0 100 0 | jq -r '.name // .block // ""')
         echo "  placed block: $placed"
         [ "$placed" = "minecraft:air" ] || fail "the control game holds $placed, so the block id was known"
+        placed=$(ctl block 0 100 1 | jq -r '.name // .block // ""')
+        echo "  placed solar block: $placed"
+        [ "$placed" = "minecraft:air" ] || fail "the control game holds $placed, so the solar block id was known"
         ctl inventory | jq -e --arg item "$GENERATOR" \
             '[(.hotbar // [])[], (.main // [])[] | select(.item == $item)] | length == 0' >/dev/null \
             || fail "the control game gave a heat generator item"
@@ -586,6 +613,54 @@ after_lava=$(lava_of "$after_line")
 [ "$after_lava" -le "$before_lava" ] || fail "the saved lava was lost: $before_lava -> $after_lava"
 echo "  (the saved compound survives: FE $before_energy -> $after_energy, lava $before_lava -> $after_lava)"
 
+echo "== the Solar Generator: sun, shade and night =="
+SOLAR=mekanismgenerators:solar_generator
+place 8 100 8 "$SOLAR"
+place 8 100 12 "$SOLAR"
+place 8 101 12 minecraft:stone
+ctl command "weather clear" >/dev/null
+ctl command "time set 6000" >/dev/null
+set_energy 8 100 8 0
+set_energy 8 100 12 0
+ctl wait 30
+solar_line=$(info 8 100 8)
+echo "  solar at noon: $solar_line"
+[ "$(energy_of "$solar_line")" -gt 0 ] || fail "a solar generator at a clear noon stored no FE: $solar_line"
+[ "$(produced_of "$solar_line")" -gt 0 ] || fail "a solar generator at a clear noon produces nothing: $solar_line"
+[ "$(sees_of "$solar_line")" = true ] || fail "the noon generator does not see the sun: $solar_line"
+want=$(expected_solar "$(day_of "$solar_line")" "$(peak_of "$solar_line")")
+echo "  jar production for day $(day_of "$solar_line") at peak $(peak_of "$solar_line"): $want FE/t"
+[ "$(produced_of "$solar_line")" = "$want" ] \
+    || fail "the noon production is $(produced_of "$solar_line") FE/t, the jar formula says $want: $solar_line"
+state_solar=$(block_state_of 8 100 8)
+echo "  solar state at noon: $state_solar"
+[ "$(active_of 8 100 8)" = true ] || fail "the producing solar generator does not read active=true: $state_solar"
+if [ "$SELFTEST" = solar ]; then
+    fail "SELFTEST=solar flipped: the noon generator produced $(produced_of "$solar_line") FE/t as it should ($solar_line)"
+fi
+echo "== the shaded twin makes nothing in daytime =="
+shade_line=$(info 8 100 12)
+echo "  shaded at noon: $shade_line"
+[ "$(produced_of "$shade_line")" = 0 ] || fail "the shaded solar generator produced FE under its roof: $shade_line"
+[ "$(sees_of "$shade_line")" = false ] || fail "the shaded generator claims to see the sun: $shade_line"
+[ "$(energy_of "$shade_line")" = 0 ] || fail "the shaded generator stored FE: $shade_line"
+shade_state=$(block_state_of 8 100 12)
+echo "  shaded state: $shade_state"
+[ "$(active_of 8 100 12)" != true ] || fail "the shaded generator reads active=true: $shade_state"
+echo "== night: the exposed generator stops =="
+ctl command "time set 18000" >/dev/null
+ctl wait 10 >/dev/null
+set_energy 8 100 8 0
+ctl wait 30
+night_line=$(info 8 100 8)
+echo "  solar at night: $night_line"
+[ "$(produced_of "$night_line")" = 0 ] || fail "the solar generator produced FE at night: $night_line"
+[ "$(energy_of "$night_line")" = 0 ] || fail "the solar generator stored FE at night: $night_line"
+night_state=$(block_state_of 8 100 8)
+echo "  solar state at night: $night_state"
+[ "$(active_of 8 100 8)" != true ] || fail "the night generator reads active=true: $night_state"
+ctl command "time set 6000" >/dev/null
+
 echo "== the menu: coal inserted through the block's menu is consumed by the fuel rule =="
 # A fresh third generator, so the only coal it ever sees arrives through its
 # menu. Relaunched --offscreen: click-slot needs a renderer (see the header).
@@ -634,4 +709,4 @@ if [ "$SELFTEST" = 1 ]; then
     echo "SELFTEST finished without failing (this is a bug in the test)"
     exit 1
 fi
-echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, a pump beside an unfuelled generator fills its lava tank through the fluid capability so the lava rises and the temp climbs above 300.0 K with an empty fuel slot while the same generator without the pump stays at lava 0 and 300.0 K, idle generators read active=false and burning ones (hopper-fed and pump-fed with an empty fuel slot) read active=true in their block state, a comparator beside the pump-fed generator reads its tank fill on the vanilla scale while stone reads 0, coal clicked into a fresh generator through its opened menu is consumed into lava with burning true and active=true, and the FE, lava and heat survive a save and relaunch"
+echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, a pump beside an unfuelled generator fills its lava tank through the fluid capability so the lava rises and the temp climbs above 300.0 K with an empty fuel slot while the same generator without the pump stays at lava 0 and 300.0 K, idle generators read active=false and burning ones (hopper-fed and pump-fed with an empty fuel slot) read active=true in their block state, a comparator beside the pump-fed generator reads its tank fill on the vanilla scale while stone reads 0, coal clicked into a fresh generator through its opened menu is consumed into lava with burning true and active=true, a solar generator at a clear noon produces the jar's exact FE/t with active=true and no fuel while its shaded twin under a roof and itself at night produce 0 inactive, and the FE, lava and heat survive a save and relaunch"

@@ -303,6 +303,206 @@ pub fn lava_in(fluid: &str, amount: i32) -> i32 {
     }
 }
 
+/// The Solar Generator's FE buffer capacity (`storage.solarGenerator`,
+/// 96,000 FE in `GeneratorsStorageConfig`).
+pub const SOLAR_CAPACITY: i32 = 96_000;
+
+/// The Solar Generator's peak generation (`solarGeneration`, 50 FE/t in
+/// `GeneratorsConfig`: the value at sun brightness 1 in a biome whose peak
+/// multiplier is 1).
+pub const SOLAR_GENERATION: i32 = 50;
+
+/// What the sky offers a solar generator one tick: the time of day, the rain
+/// and thunder levels, whether the sun is up (`sky_darken < 4`, upstream's
+/// `WorldUtils.canSeeSun`), whether open sky reaches the block, whether the
+/// dimension has a sky at all, and the biome climate the peak multiplier is
+/// read from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SolarEnvironment {
+    /// The overworld clock in ticks (`Level.getDayTime`).
+    pub day_time: i64,
+    /// The rain level, 0 to 1.
+    pub rain_level: f32,
+    /// The thunder level, 0 to 1.
+    pub thunder_level: f32,
+    /// `Level.getSkyDarken`: the sky-light reduction from time and weather.
+    pub sky_darken: i32,
+    /// Whether nothing above the block blocks the sky light (`canSeeSky`).
+    pub can_see_sky: bool,
+    /// Whether the dimension type has a sky (`DimensionType.hasSkyLight`).
+    pub has_skylight: bool,
+    /// The biome's base temperature.
+    pub temperature: f32,
+    /// The biome's downfall (rainfall).
+    pub downfall: f32,
+    /// Whether the biome has precipitation at all.
+    pub has_precipitation: bool,
+    /// Whether it is raining (`Level.isRaining`).
+    pub raining: bool,
+    /// Whether it is thundering (`Level.isThundering`).
+    pub thundering: bool,
+}
+
+/// `WorldUtils.getSunBrightness(level, 1.0)`: the sun's brightness from the
+/// time of day, scaled down by rain and thunder, floored at 0.2 and peaking
+/// at 1.0 at noon. The `+1` is upstream's partial tick of 1.0.
+#[must_use]
+pub fn sun_brightness(day_time: i64, rain_level: f32, thunder_level: f32) -> f32 {
+    let fraction = ((day_time + 1).rem_euclid(24_000) as f32) / 24_000.0 - 0.25;
+    let fraction = if fraction < 0.0 {
+        fraction + 1.0
+    } else {
+        fraction
+    };
+    let mut brightness = 1.0_f32 - (fraction * std::f32::consts::TAU).cos() * 2.0 - 0.2;
+    brightness = brightness.clamp(0.0, 1.0);
+    brightness = 1.0 - brightness;
+    brightness *= 1.0 - rain_level * 5.0 / 16.0;
+    brightness *= 1.0 - thunder_level * 5.0 / 16.0;
+    brightness * 0.8 + 0.2
+}
+
+/// `SolarCheck`'s peak multiplier: 1 plus a temperature term (best at 0.8,
+/// scaled to about 30%) and, only where it can rain, a humidity term of
+/// `-0.3 * downfall`.
+#[must_use]
+pub fn solar_peak_multiplier(temperature: f32, downfall: f32, has_precipitation: bool) -> f32 {
+    let temperature_term = 0.3 * (0.8 - temperature);
+    let humidity_term = if has_precipitation {
+        -0.3 * downfall
+    } else {
+        0.0
+    };
+    1.0 + temperature_term + humidity_term
+}
+
+/// Whether the generator sees the sun (`WorldUtils.canSeeSun`): the dimension
+/// has a sky, the sky is not darkened to night, and open sky reaches it.
+#[must_use]
+pub fn can_see_sun(environment: &SolarEnvironment) -> bool {
+    environment.has_skylight && environment.sky_darken < 4 && environment.can_see_sky
+}
+
+/// `SolarCheck.getGenerationMultiplier`: nothing without the sun, a fifth of
+/// the peak while it rains or thunders in a biome that can rain, else the
+/// peak.
+#[must_use]
+pub fn solar_generation_multiplier(environment: &SolarEnvironment) -> f32 {
+    let peak = solar_peak_multiplier(
+        environment.temperature,
+        environment.downfall,
+        environment.has_precipitation,
+    );
+    if !can_see_sun(environment) {
+        0.0
+    } else if environment.has_precipitation && (environment.raining || environment.thundering) {
+        peak * 0.2
+    } else {
+        peak
+    }
+}
+
+/// `TileEntitySolarGenerator.getProduction`: `clampToLong(50 * brightness *
+/// generation multiplier)` — the f32 product truncated, as `MathUtils.
+/// clampToLong` casts.
+#[must_use]
+pub fn solar_production(environment: &SolarEnvironment) -> i32 {
+    let produced = SOLAR_GENERATION as f32
+        * sun_brightness(
+            environment.day_time,
+            environment.rain_level,
+            environment.thunder_level,
+        )
+        * solar_generation_multiplier(environment);
+    produced as i32
+}
+
+/// `TileEntityGenerator.getMaxOutput` for a solar generator: the raw peak
+/// `clampToLong(50 * peak multiplier)`, doubled by `updateMaxOutputRaw`.
+#[must_use]
+pub fn solar_max_output(environment: &SolarEnvironment) -> i32 {
+    let peak = solar_peak_multiplier(
+        environment.temperature,
+        environment.downfall,
+        environment.has_precipitation,
+    );
+    let raw = (SOLAR_GENERATION as f32 * peak) as i32;
+    raw.max(0) * 2
+}
+
+/// What one solar tick did: the FE that reached the buffer and whether the
+/// generator saw the sun.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SolarTick {
+    /// FE added to the buffer this tick (upstream's production rate).
+    pub produced: i32,
+    /// Whether the generator saw the sun this tick.
+    pub sees_sun: bool,
+}
+
+impl SolarTick {
+    /// Whether this tick makes the generator the `active` block: it saw the
+    /// sun and produced FE into a buffer with room (`setActive` in
+    /// `onUpdateServer`). A full buffer produces nothing, so it reads
+    /// inactive even in the sun.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.sees_sun && self.produced > 0
+    }
+}
+
+/// A Solar Generator: its FE buffer. It has no fuel, no tank and no heat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SolarGenerator {
+    /// Stored FE, the int `energy` in the block entity's saved compound.
+    pub energy: i32,
+}
+
+impl SolarGenerator {
+    /// A generator with an empty buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { energy: 0 }
+    }
+
+    /// A generator read back from a saved compound, clamped to the buffer.
+    #[must_use]
+    pub fn from_saved(energy: i32) -> Self {
+        Self {
+            energy: energy.clamp(0, SOLAR_CAPACITY),
+        }
+    }
+
+    /// One server tick (`TileEntitySolarGenerator.onUpdateServer`): in the
+    /// sun, with room in the buffer, the production reaches the buffer; at
+    /// night or in shade nothing is made and the generator is inactive.
+    pub fn tick(&mut self, environment: SolarEnvironment) -> SolarTick {
+        let sees_sun = can_see_sun(&environment);
+        let room = SOLAR_CAPACITY - self.energy;
+        let produced = if sees_sun {
+            solar_production(&environment).min(room).max(0)
+        } else {
+            0
+        };
+        self.energy += produced;
+        SolarTick { produced, sees_sun }
+    }
+
+    /// What this tick offers the block below: the buffer, capped by the
+    /// output rate and by the room the acceptor has.
+    #[must_use]
+    pub fn output_offer(&self, room: i32, max_output: i32) -> i32 {
+        self.energy.min(max_output.max(0)).min(room.max(0)).max(0)
+    }
+
+    /// Take the FE the acceptor accepted out of the buffer.
+    pub fn emit(&mut self, accepted: i32) -> i32 {
+        let moved = accepted.clamp(0, self.energy.max(0));
+        self.energy -= moved;
+        moved
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,6 +870,122 @@ mod tests {
             15,
             "an overfull reading clamps to fifteen"
         );
+    }
+
+    /// A clear noon in the plains: sun up, open sky, plains climate
+    /// (temperature 0.8, downfall 0.4, precipitation possible, not raining).
+    fn solar_noon() -> SolarEnvironment {
+        SolarEnvironment {
+            day_time: 6_000,
+            rain_level: 0.0,
+            thunder_level: 0.0,
+            sky_darken: 0,
+            can_see_sky: true,
+            has_skylight: true,
+            temperature: 0.8,
+            downfall: 0.4,
+            has_precipitation: true,
+            raining: false,
+            thundering: false,
+        }
+    }
+
+    #[test]
+    fn a_clear_noon_in_the_plains_makes_44_fe_a_tick() {
+        // Jar: production = trunc(50 * brightness * generationMultiplier);
+        // brightness at noon clear is 1.0, and the plains peak multiplier is
+        // 1 + 0.3*(0.8-0.8) - 0.3*0.4 = 0.88, so 50 * 0.88 = 44 FE/t.
+        assert_eq!(solar_production(&solar_noon()), 44);
+        let mut generator = SolarGenerator::new();
+        let tick = generator.tick(solar_noon());
+        assert_eq!(tick.produced, 44);
+        assert!(tick.sees_sun);
+        assert!(tick.active(), "producing in the sun is the active state");
+        assert_eq!(generator.energy, 44);
+    }
+
+    #[test]
+    fn night_makes_nothing_and_is_inactive() {
+        let mut night = solar_noon();
+        night.day_time = 18_000;
+        night.sky_darken = 4;
+        assert_eq!(solar_production(&night), 0, "the sun is down");
+        let mut generator = SolarGenerator::new();
+        let tick = generator.tick(night);
+        assert_eq!(tick.produced, 0);
+        assert!(!tick.active());
+        assert_eq!(generator.energy, 0);
+    }
+
+    #[test]
+    fn a_shaded_generator_makes_nothing_at_noon() {
+        let mut shaded = solar_noon();
+        shaded.can_see_sky = false;
+        assert_eq!(solar_production(&shaded), 0, "a roof blocks the sun");
+        let mut generator = SolarGenerator::new();
+        let tick = generator.tick(shaded);
+        assert_eq!(tick.produced, 0);
+        assert!(!tick.sees_sun);
+        assert!(!tick.active());
+    }
+
+    #[test]
+    fn rain_cuts_production_to_a_fifth_of_the_peak() {
+        let mut rainy = solar_noon();
+        rainy.raining = true;
+        rainy.rain_level = 1.0;
+        // Brightness at full rain: (1 - 5/16) then *0.8 + 0.2 = 0.75; the
+        // generation multiplier drops to peak * 0.2 = 0.176, so
+        // trunc(50 * 0.75 * 0.176) = 6 FE/t.
+        assert_eq!(solar_production(&rainy), 6);
+    }
+
+    #[test]
+    fn a_hot_dry_biome_peaks_lower() {
+        let mut desert = solar_noon();
+        desert.temperature = 2.0;
+        desert.downfall = 0.0;
+        desert.has_precipitation = false;
+        // Peak 1 + 0.3*(0.8-2.0) = 0.64 (no humidity term: it never rains),
+        // so a clear noon makes trunc(50 * 0.64) = 32 FE/t.
+        assert_eq!(solar_production(&desert), 32);
+    }
+
+    #[test]
+    fn sun_brightness_peaks_at_noon_and_floors_at_midnight() {
+        assert_eq!(sun_brightness(6_000, 0.0, 0.0), 1.0);
+        assert!((sun_brightness(18_000, 0.0, 0.0) - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_full_solar_buffer_makes_nothing_and_is_inactive() {
+        let mut generator = SolarGenerator::from_saved(SOLAR_CAPACITY);
+        let tick = generator.tick(solar_noon());
+        assert_eq!(tick.produced, 0, "no room, no production");
+        assert!(!tick.active());
+        assert_eq!(generator.energy, SOLAR_CAPACITY);
+    }
+
+    #[test]
+    fn solar_production_is_clamped_by_the_buffer_space() {
+        let mut generator = SolarGenerator::from_saved(SOLAR_CAPACITY - 10);
+        let tick = generator.tick(solar_noon());
+        assert_eq!(tick.produced, 10);
+        assert_eq!(generator.energy, SOLAR_CAPACITY);
+    }
+
+    #[test]
+    fn the_solar_max_output_is_twice_the_peak_production() {
+        // TileEntityGenerator.updateMaxOutputRaw doubles the raw peak:
+        // trunc(50 * 0.88) = 44, doubled is 88 FE/t in the plains.
+        assert_eq!(solar_max_output(&solar_noon()), 88);
+        let mut generator = SolarGenerator::from_saved(1_000);
+        assert_eq!(
+            generator.emit(generator.output_offer(i32::MAX, 88)),
+            88,
+            "the emit cap is the doubled peak"
+        );
+        assert_eq!(generator.energy, 912);
     }
 
     #[test]

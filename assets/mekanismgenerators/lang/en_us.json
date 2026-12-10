@@ -4,5 +4,10 @@
   "block.mekanismgenerators.heat_generator": "Heat Generator",
   "container.mekanismgenerators.heat_generator": "Heat Generator",
   "description.mekanismgenerators.heat_generator": "A generator that uses the heat of lava or other burnable resources to produce energy.",
-  "item.mekanismgenerators.heat_generator": "Heat Generator"
+  "item.mekanismgenerators.heat_generator": "Heat Generator",
+  "block.mekanismgenerators.solar_generator": "Solar Generator",
+  "container.mekanismgenerators.solar_generator": "Solar Generator",
+  "description.mekanismgenerators.solar_generator": "A generator that uses the power of the sun to produce energy.",
+  "item.mekanismgenerators.solar_generator": "Solar Generator",
+  "item.mekanismgenerators.solar_panel": "Solar Panel"
 }

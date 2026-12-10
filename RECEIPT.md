@@ -1,11 +1,11 @@
-# Package receipt — mekanismgenerators 0.2.4
+# Package receipt — mekanismgenerators 0.2.5
 
 | field | value |
 |---|---|
-| version | `0.2.4` |
+| version | `0.2.5` |
 | file | `mekanismgenerators.hmod` |
-| bytes | 40,227 |
-| sha256 | `c4d521a9ceac3b2fa7d4a05d089a04c6b256f5c3273024806382abe8edc9d405` |
+| bytes | 55,540 |
+| sha256 | `906dc9e312ed46d42fb10727b942d0622eee0fee565003894faa72598b7994ff` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` |

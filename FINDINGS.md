@@ -59,6 +59,24 @@ copied or translated.
   `III / WOW / CFC` over `c:ingots/*`, planks and a furnace, and the "Your First
   Generator" advancement.
 
+## Solar Generator (slice 5 addendum, 2026-12-10)
+
+Read from the same tag (`TileEntitySolarGenerator.java`, `TileEntityGenerator.java`,
+`WorldUtils.getSunBrightness`/`canSeeSun`, `GeneratorsConfig` /
+`GeneratorsStorageConfig` class constants in the jar) and the jar's
+`blockstates/solar_generator.json`, `models/block/solar_generator.json`,
+`recipe/generator/solar.json`, `recipe/solar_panel.json`:
+
+- `solarGeneration` **50 FE/t** peak; `storage.solarGenerator` **96,000 FE**.
+- Production `trunc(50 × brightness × generationMultiplier)`; brightness is
+  the vanilla sun curve (1.0 noon, 0.2 floor, rain/thunder scaled).
+- Sees the sun iff the dimension has sky light, `getSkyDarken() < 4`, and
+  `canSeeSky(pos)`; the generation multiplier is the biome peak
+  (`1 + 0.3(0.8 − temp) − 0.3·downfall`, humidity only where it can rain),
+  cut to a fifth while raining/thundering in a precipitating biome.
+- Emits from the **bottom** at `2 × trunc(50 × peak)` FE/t; `active` while
+  producing into a non-full buffer. Plains clear noon: **44 FE/t**.
+
 ## Where the rewrite differs
 
 Recorded in full in `../mekanismgenerators/notes.md`; the source-level ones are:

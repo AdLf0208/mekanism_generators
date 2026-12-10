@@ -2,6 +2,8 @@
   "title": "Mekanism: Generators",
   "icon": "mekanismgenerators:heat_generator",
   "items": [
-    "mekanismgenerators:heat_generator"
+    "mekanismgenerators:heat_generator",
+    "mekanismgenerators:solar_generator",
+    "mekanismgenerators:solar_panel"
   ]
 }

@@ -1,7 +1,7 @@
 id = "mekanismgenerators"
 name = "Mekanism: Generators"
-version = "0.2.4"
-description = """A port of Mekanism: Generators for Horizon, slice 1: the Heat Generator. One block
+version = "0.2.5"
+description = """A port of Mekanism: Generators for Horizon: the Heat Generator and the Solar Generator. One block
 whose fuel slot turns burnable items into lava, a 24,000 mB lava tank, a heat capacitor fed by the
 burning lava, the lava beside it and an ultrawarm dimension, and a 160,000 FE buffer filled by the
 Carnot conversion of the heat the capacitor loses (112 FE/t on coal, 96 on six lava sides, 39 in
@@ -13,7 +13,10 @@ It emits that buffer from its `facing` side at up to 1,020 FE/t into an acceptor
 generator then burns that lava with no fuel in the slot. Its block state carries an
 `active` property that follows burning/producing, a comparator reads the lava tank's
 fill, and using the block opens a vanilla menu on the fuel slot (coal put in there is
-consumed by the same fuel rule). Not yet ported: the other generators, the reactors
+consumed by the same fuel rule). The Solar Generator makes FE from the sun alone into a
+96,000 FE buffer (50 FE/t at peak sun brightness in a biome with peak multiplier 1, a
+fifth of the peak while it rains), emits from its bottom face, and reads `active` while
+it produces. Not yet ported: the other generators, the reactors
 and turbine, upstream's custom GUI screen and the `active` model."""
 authors = ["Aidan C. Brady", "AdLf0208"]
 license = "MIT"

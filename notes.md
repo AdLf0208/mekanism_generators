@@ -1146,21 +1146,198 @@ with the parent `mekanism` shape and recorded above, not an upstream defect.
 5. Everything else from §"Deviations and gaps (slice 1)" is unchanged (other
    generators, reactors, turbine, suit modules, ambient-temperature gap).
 
+## Slice 5 — the Solar Generator (version 0.2.5, 2026-12-10)
+
+Pin **Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. This closes "Next slices" 2's solar
+item (§"Next slice" of slice 4): the same generator shape with a sun-exposure
+rule instead of a fuel slot.
+
+### Jar rates first (tag `v1.21.1-10.7.19.85`, jar
+`MekanismGenerators-1.21.1-10.7.19.85.jar`)
+
+| Upstream | Value | Source |
+|---|---|---|
+| peak generation | **50 FE/t** (`solarGeneration`) | `GeneratorsConfig` class constant `ldc2_w 50l` (javap) + `TileEntitySolarGenerator.getConfiguredMax` |
+| buffer | **96,000 FE** (`storage.solarGenerator`) | `GeneratorsStorageConfig` class constant `ldc2_w 96000l` |
+| production | `trunc(50 * sunBrightness * generationMultiplier)` (`MathUtils.clampToLong` truncates) | `TileEntitySolarGenerator.getProduction`; `WorldUtils.getSunBrightness(level, 1.0)` |
+| sun brightness | vanilla curve on `getTimeOfDay`: 1.0 at noon, 0.2 floor, scaled by `(1 - rain*5/16)(1 - thunder*5/16)`, then `*0.8+0.2` | `WorldUtils.getSunBrightness` |
+| sees sun | dimension has sky light **and** `getSkyDarken() < 4` **and** `canSeeSky(pos)` | `WorldUtils.canSeeSun` |
+| peak multiplier | `1 + 0.3*(0.8 - biomeTemp) - 0.3*downfall` (humidity only if the biome can precipitate) | `TileEntitySolarGenerator$SolarCheck` |
+| rain penalty | generation multiplier = peak * 0.2 while raining/thundering in a biome that can rain | `SolarCheck.getGenerationMultiplier` |
+| emit side | **bottom** (`ENERGY_SIDES = {RelativeSide.BOTTOM}`), at `getMaxOutput = 2 * trunc(50 * peak)` | `TileEntitySolarGenerator`, `TileEntityGenerator.updateMaxOutputRaw` |
+| active | `seesSun && canFunction() && needed > 0` (a full buffer reads inactive) | `TileEntitySolarGenerator.onUpdateServer` |
+| recipe | `###/AIA/OEO` over solar panels, `mekanism:alloys/infused`, `mekanism:energy_tablet`, `c:ingots/iron`, `c:ingots/osmium` | jar `data/mekanismgenerators/recipe/generator/solar.json` |
+
+Plains at a clear noon: brightness 1.0, peak `1 - 0.3*0.4 = 0.88`, so
+**44 FE/t** — the exact value the in-game leg asserts below.
+
+### Pin surfaces measured first (all present — nothing blocked)
+
+| Needed read | Pin surface (`LevelRef`) | Verdict |
+|---|---|---|
+| time of day | `day_time(host)` (`getOverworldClockTime`) | present |
+| sun up | `get_sky_darken(host)` — upstream's `< 4` test verbatim | present |
+| open sky | `can_see_sky(host, pos)` | present, with the measured constraint below |
+| dimension sky | `dimension_type(host).has_skylight` | present |
+| rain/thunder | `weather(host)` levels + `is_raining(host)` / `is_thundering(host)` | present |
+| biome climate | `biome_at(host, pos)` + `biome_properties(host, biome)` (`temperature`, `downfall`, `has_precipitation`) | present; temperature is the biome **base**, not height-adjusted (deviation) |
+
+Two measured pin behaviours, both found with probes (`probe-solar*.log` in
+evidence):
+
+1. **`can_see_sky` at the block's own cell answers false** under open sky at
+   noon (`dbg_darken 0, dbg_light 1, dbg_sky 0` in the saved compound read by
+   `/data get block`), while the cell **above** answers true — the pattern the
+   powah and extended-industrialization panels already use. The solar tick
+   reads the cell above.
+2. **An `Unchanged` block-entity tick reply discards that tick's compound
+   write**: forcing `Changed` made the tick's keys appear in `/data get
+   block`; under `Unchanged` the stored `produced` froze at its last
+   producing value across nightfall/roofing. The solar tick therefore replies
+   `Unchanged` only when the buffer **and** `produced` **and** `sees_sun` all
+   match the stored ones. (The heat tick keeps its older condition; its
+   legs never assert that transition.)
+
+### Change
+
+- `src/runtime.rs`: `SolarGenerator` (96,000 FE buffer), `SolarEnvironment`,
+  `sun_brightness`, `solar_peak_multiplier`, `can_see_sun`,
+  `solar_generation_multiplier`, `solar_production`, `solar_max_output`,
+  `SolarTick::active` — the jar formulas above in f32 (the truncation to
+  44 at the plains peak depends on f32 rounding, as in Java).
+- `src/solar_generator.rs`: the Part (tick: read sky → produce → emit down →
+  sync `active`), the output-only 96,000 FE buffer declaration (static
+  extract rate 100 FE/t = 2×50 at peak 1; the push applies the biome's own
+  doubled peak), the in-place level read, and the solar share of
+  `/mekanismgenerators info|energy`. The info line carries the tick's
+  `produced`, `sees_sun`, `peak` and `day` so the check recomputes the jar's
+  exact production from the game's own clock and biome.
+- Content: `solar_generator` block (barrel template + `active`, as the heat
+  one), blockstate `facing × open × active` on upstream's carried model
+  (textures moved into this namespace, `ports`/`ports_led` already carried),
+  the `solar_panel` item, self-drop loot, the jar's two recipes, lang keys,
+  creative tab and pickaxe tag entries.
+- `horizon-mod.toml`: 0.2.4 → **0.2.5**.
+
+### Red → green
+
+1. **Unit red** (`sdk-solar-red.log`, exit 101): the nine solar tests landed
+   without the rule (`SolarGenerator`/`solar_production` missing, 20 errors).
+2. **Green**: 47 unit tests (9 new: clear-noon plains = 44, night 0, shaded
+   0, rain = 6, desert peak = 32, brightness noon/midnight, full buffer,
+   space clamp, doubled-peak emit), clippy `-D warnings` exit 0, `fmt`
+   clean.
+3. **In-game red** (`e2e-solar-default.log`, `EXIT:1`): first run read
+   `producing 0, sees_sun false` at noon — diagnosed by probe (above) to the
+   own-cell `can_see_sky` read and the `Unchanged` write discard; both fixed
+   as described.
+4. **Green**: default run `PASS` + `EXIT:0` (`e2e-solar-default2.log`);
+   `SELFTEST=solar` fails as required (`e2e-solar-selftest.log`, `EXIT:1`).
+   All heat legs (fuel, emission, tank pump, active/comparator/menu,
+   persistence) stay green in the same run.
+
+### Ladder (all through `ports/tools/build-slot.sh`, from inside the port,
+`BUILD_LOCAL` unset; `cargo fmt` write-back ran as a local slot step because
+the forwarded fmt does not write sources back)
+
+| Step | Result | Evidence |
+|---|---|---|
+| unit red | exit 101, 20 errors | `sdk-solar-red.log` |
+| unit tests | **47 passed**, 0 failed, exit 0 | `sdk-solar-test-final2.log` |
+| lints | `cargo clippy --all-targets -- -D warnings` exit 0 | `sdk-solar-clippy-final2.log` |
+| format | `cargo fmt --check` clean, exit 0 | `sdk-solar-fmtcheck-final2.log` |
+| build ×2 | byte-identical (`cmp` exit 0) | `sdk-solar-build-final3/4.log` |
+| registry check | `0.2.5 (native-mod, format native-1/11cd443…/e59da90…, for 26.3)`, **55,540 B**, exit 0 | `sdk-solar-check-final2.log` |
+| fits | `11cd443  made for`, exit 0 | `sdk-solar-fits-final2.log` |
+| launcher game | `native-11cd443-90c97b519d05` (mekanism + mekanismgenerators 0.2.5 + rangedpumps), exit 0 | `mekanismgenerators-e2e/build-game-solar-final2.log` |
+| in-game | `PASS` + `EXIT:0` | `mekanismgenerators-e2e/e2e-solar-default2.log` |
+| fail-capable | `SELFTEST=solar` → `FAIL` + `EXIT:1` | `mekanismgenerators-e2e/e2e-solar-selftest.log` |
+
+**Package:** `mekanismgenerators.hmod` **55,540 B**, SHA-256
+`906dc9e312ed46d42fb10727b942d0622eee0fee565003894faa72598b7994ff` (a copy
+with its hash is in `ports/_shared/evidence/mekanismgenerators/`).
+
+### The in-game check (quoted from `e2e-solar-default2.log`)
+
+```
+  solar at noon: mekanismgenerators:solar_generator at 8,100,8: 1848/96000 FE, producing 44 FE/t, sees_sun true, peak 0.880000, day 6043, facing north, t=1940
+  solar state at noon: mekanismgenerators:solar_generator[active=true,facing=north,open=false]
+  shaded at noon: mekanismgenerators:solar_generator at 8,100,12: 0/96000 FE, producing 0 FE/t, sees_sun false, peak 0.880000, day 1889, facing north, t=1952
+  shaded state: mekanismgenerators:solar_generator[active=false,facing=north,open=false]
+  solar at night: mekanismgenerators:solar_generator at 8,100,8: 0/96000 FE, producing 0 FE/t, sees_sun false, peak 0.880000, day 18001, facing north, t=2011
+  solar state at night: mekanismgenerators:solar_generator[active=false,facing=north,open=false]
+```
+
+What it proves:
+
+- **day/clear, no fuel**: `producing 44 FE/t` — recomputed in the harness
+  from the parsed `day 6043` and `peak 0.880000` through the jar formula
+  (`trunc(50 × brightness × 0.88)`), not merely `> 0` — with `sees_sun true`,
+  the buffer charging (1,848 FE), and `active=true` parsed from `ctl block`.
+  The plains-noon value is flat for hundreds of ticks around noon, so the
+  read is not a knife-edge.
+- **shaded control**: the twin under a stone roof reads `producing 0`,
+  `sees_sun false`, 0 FE stored, `active=false` in the same daytime.
+- **night**: after `time set 18000`, `producing 0` / `active=false` with the
+  buffer drained to 0 first, so nothing is stored at night either.
+- The control leg (unmodified game) also asserts the solar id is unknown
+  there, and every heat leg stays green in the same run.
+
+### Coverage after this slice
+
+| Family (jar) | State | Where |
+|---|---|---|
+| heat generator (fuel→lava, capacitor, buffer, emission, tank capability, active/comparator/menu) | `tested` | slices 1–4 legs, still green in this run |
+| **solar generator** (sun rule, 96,000 buffer, bottom emit declaration, active) | `tested` | this leg: noon exact 44 FE/t + active, shaded 0, night 0, `SELFTEST=solar` invert |
+| **solar panel item** | `tested` | registered (`ctl give` in probe, `probe-solar9.log`); recipe still blocked (below) |
+| solar recipes (`solar.json`, `solar_panel.json`) | `blocked(no c:ingots/osmium provider; mekanism:energy_tablet and mekanism:alloys/infused are not in the parent port either)` | carried from the jar; the game logs `recipes: invalid ingredient … "#c:ingots/osmium"`; not claimed as craftable |
+| heat recipe | `blocked(no c:ingots/osmium provider)` | unchanged |
+| custom GUI screens, `active` model/light/particles, custom shapes, side configuration, comparator on solar, energy-slot (battery drain) on solar | `not ported` | gaps below |
+| wind/bio/gas/advanced-solar generators, reactors, turbine, suit modules | `not ported` | §"Deviations and gaps" 11 |
+
+No upstream defect was found in this family: the sun rule, the biome peak,
+the rain fifth and the bottom emit side all match the tag read. The
+`can_see_sky` own-cell false and the `Unchanged` write discard are pin
+behaviours, worked around and recorded above.
+
+### Gaps after slice 5
+
+1. **Biome temperature is the base value**, where upstream reads the
+   height-adjusted temperature (`Biome.getTemperature(pos)`); the pin's
+   `biome_properties` gives the base. In high or low places the peak can
+   differ slightly from the Java mod.
+2. **Declared extract rate is static** (100 FE/t): a cable pulling through
+   the capability sees that rate in every biome, while the generator's own
+   bottom push uses the biome's doubled peak (88 FE/t in the plains).
+   Upstream's capability rate follows the peak everywhere.
+3. **No energy-item slot** (upstream's drain slot), **no comparator** on the
+   solar buffer, **no menu** declared for it (there is no fuel slot to show);
+   every face still extracts, as with the heat buffer.
+4. **Emit-down is declared and pushed but not separately proven against an
+   acceptor** in this slice (the heat front-face emission leg proves the
+   shared push shape; the solar push differs only in face and rate). A
+   cube-below leg is the natural add-on if a reviewer wants it.
+5. Everything else from §"Deviations and gaps (slice 1)" is unchanged
+   (custom screens/models/shapes, side configuration, break-state
+   carry-over, the other generators, reactors, turbine).
+
 ## Next slice
 
-The next family in the port's own order ("Next slices" 2) is **the Solar
-Generator** — the mod's next generator, same `TileEntityGenerator` shape with a
-sun-exposure fuel rule instead of a fuel slot. It fits the tier as a **machines**
-feature (block entity, FE buffer, tick and the `active`/comparator/menu shapes
-this slice established), and it is provable in game on the same three-mod
-launcher build: with the world time set to day and clear weather, the parsed
-`/mekanismgenerators info` line for a placed solar generator must report
-`producing > 0` with `active=true` and no fuel, at night it must report
-`producing 0` / `active=false`, and a shaded control (same generator under a
-solid roof, or below the arena floor) must stay at 0 in daytime — the jar's
-exact rates and sky conditions to be read from the tag first, not assumed. The
-heat-generator remainder (custom screen drawing, `active` model/light,
-break-state carry-over) and the recipe family
-(`blocked(no c:ingots/osmium provider)`) stay open behind it.
+The next family in the port's own order ("Next slices" 2, continued) is the
+**Wind Generator** — the same `TileEntityGenerator` shape with an
+altitude-driven fuel rule (`windGenerationMin`/`windGenerationMax` between
+`windGenerationMinY`/`windGenerationMaxY` in the jar config, to be read from
+the tag first, not the heat or solar numbers). It fits the tier as a
+**machines** feature (block entity, FE buffer, tick, `active` state, bottom
+or front emit per its jar `ENERGY_SIDES`), and it is provable on the same
+three-mod launcher build: place two wind generators in the arena column, one
+at a low Y and one near the build ceiling, and assert the parsed
+`/mekanismgenerators info` line reports the jar's exact `producing` FE/t for
+each height (and `active=true` where it produces), with the low one at its
+jar minimum — heights and rates read from the tag first. The solar emit-down
+acceptor leg (gap 4 above), the advanced solar generator, and the
+heat-generator remainder (custom screen, `active` model/light,
+break-state) stay behind it.
 
 Skills: superpowers/using-superpowers,brainstorming,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices

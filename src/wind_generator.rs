@@ -17,7 +17,7 @@ use mod_api::{
 
 use crate::runtime::{
     WIND_CAPACITY, WIND_GENERATION_MAX, WIND_MAX_OUTPUT, WindEnvironment, WindGenerator,
-    wind_max_y, wind_min_y,
+    split_emit, wind_max_y, wind_min_y,
 };
 
 /// The slice's third block; the block entity type declared for it carries
@@ -232,56 +232,51 @@ fn to_u32(amount: i32) -> u32 {
     u32::try_from(amount.max(0)).unwrap_or(0)
 }
 
-/// Push the buffer into the neighbour at `at`, through the face opposite
-/// `from`, as `TileEntityGenerator`'s `CableUtils.emit` does on one of the
-/// wind generator's `FRONT`/`BOTTOM` sides: at most `WIND_MAX_OUTPUT` FE a
-/// tick, only what the acceptor takes.
-fn emit_into(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    at: [i32; 3],
-    from: Direction,
-    state: &mut WindGenerator,
-) -> i32 {
-    let Some(target) = level.capability(&mut *host, &ENERGY, at, Some(from.opposite())) else {
-        return 0;
-    };
-    let stored = to_i32(target.amount(&mut *host));
-    let room = to_i32(target.capacity(&mut *host)).saturating_sub(stored);
-    let offer = state.output_offer(room, WIND_MAX_OUTPUT);
-    if offer == 0 {
-        return 0;
-    }
-    let accepted = host
-        .transaction(|host, tx| Ok::<u32, ()>(target.insert(host, tx, to_u32(offer))))
-        .map_or(0, to_i32);
-    state.emit(accepted)
-}
-
-/// Emit on both of upstream's wind sides: the block state's `facing` (the
-/// front) and the bottom.
+/// Push the buffer into the neighbours on the wind generator's two emit
+/// sides, as `TileEntityGenerator`'s `CableUtils.emit` does: it hands
+/// `EmitUtils.sendToAcceptors` the doubled max output ONCE for all of
+/// `ENERGY_SIDES`, and that total is split fairly across the acceptor
+/// handlers (480 each when both sides accept, the whole 960 when one does,
+/// the excess moving to the other side when one has less room).
 fn emit(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], state: &mut WindGenerator) {
+    // Upstream's ENERGY_SIDES order: front first, bottom second (the
+    // remainder of an odd split goes to the earlier side).
+    let mut sides: [Option<([i32; 3], Direction)>; 2] = [None, None];
     if let Some(face) = level
         .block_property(&*host, pos, "facing")
         .as_deref()
         .and_then(facing_of)
     {
         let [dx, dy, dz] = face.normal();
-        emit_into(
-            host,
-            level,
-            [pos[0] + dx, pos[1] + dy, pos[2] + dz],
-            face,
-            state,
-        );
+        sides[0] = Some(([pos[0] + dx, pos[1] + dy, pos[2] + dz], face));
     }
-    emit_into(
-        host,
-        level,
-        [pos[0], pos[1] - 1, pos[2]],
-        Direction::Down,
-        state,
-    );
+    sides[1] = Some(([pos[0], pos[1] - 1, pos[2]], Direction::Down));
+
+    // Probe every acceptor's room first: the split is a decision over all
+    // sides together, not one insert at a time.
+    let mut rooms = [0_i32; 2];
+    for (i, side) in sides.iter().enumerate() {
+        let Some((at, from)) = side else { continue };
+        if let Some(target) = level.capability(&mut *host, &ENERGY, *at, Some(from.opposite())) {
+            let stored = to_i32(target.amount(&mut *host));
+            rooms[i] = to_i32(target.capacity(&mut *host)).saturating_sub(stored);
+        }
+    }
+    let total = state.output_offer(i32::MAX, WIND_MAX_OUTPUT);
+    let shares = split_emit(total, &rooms);
+    for (i, side) in sides.iter().enumerate() {
+        let Some((at, from)) = side else { continue };
+        if shares[i] == 0 {
+            continue;
+        }
+        let Some(target) = level.capability(&mut *host, &ENERGY, *at, Some(from.opposite())) else {
+            continue;
+        };
+        let accepted = host
+            .transaction(|host, tx| Ok::<u32, ()>(target.insert(host, tx, to_u32(shares[i]))))
+            .map_or(0, to_i32);
+        state.emit(accepted);
+    }
 }
 
 /// `TileEntityGenerator.setActive`: the block state's `active` property

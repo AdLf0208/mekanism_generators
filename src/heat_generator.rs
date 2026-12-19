@@ -8,18 +8,22 @@
 //! fuel slot, an output-only buffer), that the state written to the saved
 //! compound reads back, and the exact line `/mekanismgenerators info` prints.
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use mod_api::{
-    self, AnalogOutputEvent, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent,
-    BlockEntityTickReply, BlockEntityTicksEvent, BlockPart, Compound, Direction, ENERGY,
-    HasAnalogOutputEvent, Host, HostTransaction, ItemStack, LevelHost, LevelRef, LevelSide,
-    ModContainer, ModEnergyBuffer, ModFluidTanks, NeighbourUpdate, ServerHost, Tag,
+    self, AnalogOutputEvent, BlockDropsEvent, BlockEntityClientTickEvent,
+    BlockEntityClientTicksEvent, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent,
+    BlockEntityTickReply, BlockEntityTicksEvent, BlockPart, ClientHost, Compound, Direction,
+    DrawContext, ENERGY, HasAnalogOutputEvent, Host, HostTransaction, ITEM_ENERGY, ItemKey,
+    ItemStack, LevelHost, LevelRef, LevelSide, MenuContainer, MenuPart, MenuSlotRulesEvent,
+    ModContainer, ModEnergyBuffer, ModFluidTanks, ParticleKey, ParticleOptions, Screen,
+    ScreenDrawEvent, ScreenEvent, ServerHost, SoundPlay, SoundRef, SoundSource, SoundState, Tag,
 };
 
 use crate::runtime::{
     AMBIENT_TEMPERATURE, CAPACITY, Environment, HEAT_CAPACITY, HeatGenerator, LAVA_CAPACITY,
-    LAVA_FLUID, MAX_OUTPUT, comparator_strength, lava_in,
+    LAVA_FLUID, MAX_OUTPUT, comparator_strength, energy_gauge_permille, lava_gauge_permille,
+    lava_in,
 };
 
 /// The slice's one block; the block entity type declared for it carries the
@@ -30,6 +34,27 @@ pub(crate) const GENERATOR: &str = "mekanismgenerators:heat_generator";
 /// has no bearing on it.
 const GENERATOR_TYPE: &str = "heat_generator";
 
+/// The block entity type's own registry id: the `id` a carried
+/// `minecraft:block_entity_data` payload is tagged with, so vanilla's
+/// placement loads it only into this generator (`TypedEntityData.loadInto`).
+pub(crate) const GENERATOR_TYPE_ID: &str = "mekanismgenerators:heat_generator";
+
+/// Vanilla's component that carries a block entity's saved data on its item.
+const BLOCK_ENTITY_DATA: &str = "minecraft:block_entity_data";
+
+/// The heat generator's own sound event (`tile.generator.heat` in the jar's
+/// `sounds.json`, carried with its `heat.ogg`): the looping hum the client
+/// copy plays while the generator works.
+const GENERATOR_SOUND: &str = "mekanismgenerators:tile.generator.heat";
+
+/// Upstream's replay cooldown (`TileEntityMekanism.updateSound` sets
+/// `playSoundCooldown = 20` after a play): the looping sound's repeat delay.
+const SOUND_REPEAT_DELAY: i32 = 20;
+
+/// The smoke particle key, resolved once in `register`: a client tick cannot
+/// name a particle it did not register.
+pub(crate) static SMOKE_PARTICLE: OnceLock<ParticleKey> = OnceLock::new();
+
 /// The lava block a neighbour's block key names.
 const LAVA_BLOCK: &str = "minecraft:lava";
 
@@ -38,17 +63,20 @@ const LAVA_BLOCK: &str = "minecraft:lava";
 /// bundle did the same).
 const NETHER: &str = "minecraft:the_nether";
 
-/// The fuel slot (upstream's `fuelSlot`; the energy slot is not ported).
+/// The fuel slot (upstream's `fuelSlot`): the furnace menu's input slot.
 const FUEL_SLOT: usize = 0;
 
+/// The energy slot (upstream's `EnergyInventorySlot`): the furnace menu's
+/// second slot, where a chargeable item is drained into the FE buffer.
+const ENERGY_SLOT: usize = 1;
+
 /// How many slots the generator's container has: the vanilla furnace menu's
-/// three (input, fuel, result), of which only slot 0 — the menu's input
-/// slot — is the fuel slot automation and the tick reach. The engine drops
-/// a declared menu whose slot count differs from the container's, and no
-/// one-slot vanilla menu exists, so the container declares the furnace
-/// menu's three exactly as the parent `mekanism` smelter/chamber do; slots
-/// 1 and 2 are inert menu slots here (upstream's GUI has an energy slot in
-/// the second, which this port does not draw).
+/// three (input, fuel, result), of which slot 0 is the fuel slot automation and
+/// the tick reach, and slot 1 is the energy slot the tick drains. The engine
+/// drops a declared menu whose slot count differs from the container's, and no
+/// one-slot vanilla menu exists, so the container declares the furnace menu's
+/// three exactly as the parent `mekanism` smelter/chamber do; slot 2 is an
+/// inert menu slot here.
 const SLOTS: usize = 3;
 
 /// The block entity type declared for the generator, built in `Hooks::register`.
@@ -67,14 +95,21 @@ pub(crate) fn declare(registrar: &mut dyn mod_api::Registrar) -> mod_api::BlockE
 /// inserted through the menu is consumed by the same fuel rule.
 pub(crate) const MENU: &str = "minecraft:furnace";
 
-/// The generator's container: one fuel slot every face reaches
-/// (`native_block_entity_container`'s `ModContainer` at the retired pin).
+/// The generator's container: the fuel slot every face reaches
+/// (`native_block_entity_container`'s `ModContainer` at the retired pin) and
+/// the energy slot the menu and the tick reach.
 pub(crate) fn container() -> ModContainer {
     ModContainer {
         slots: SLOTS,
+        // Automation reaches only the fuel slot: the energy slot is the menu's.
         faces: std::array::from_fn(|_| vec![FUEL_SLOT]),
-        inputs: vec![FUEL_SLOT],
-        outputs: vec![FUEL_SLOT],
+        // The energy slot takes items too (upstream's battery slot): an
+        // `ITEM_ENERGY` exchange into a tablet there stays there instead of
+        // spilling to the fuel slot (the parent port's slice-29 lesson).
+        inputs: vec![FUEL_SLOT, ENERGY_SLOT],
+        // The player may take the tablet back out of the menu; no face reaches
+        // slot 1, so this exposes no extra automation.
+        outputs: vec![FUEL_SLOT, ENERGY_SLOT],
         menu: Some(MENU.to_owned()),
     }
 }
@@ -159,6 +194,75 @@ pub(crate) fn write(saved: &mut Tag, state: &HeatGenerator, produced: i32, burni
     entry.insert("Fluid".into(), Tag::String(fluid.into()));
     entry.insert("Amount".into(), Tag::Int(state.lava));
     nbt.insert("fluids".into(), Tag::List(vec![Tag::Compound(entry)]));
+}
+
+/// The `minecraft:block_entity_data` payload a broken generator's item
+/// carries: its own saved compound tagged with its type id. This is the jar
+/// loot table's `copy_components` (`mekanism:energy`, `mekanism:fluids`,
+/// `mekanism:heat_data` from the block entity) in this port's saved keys:
+/// the `energy` int, the `lava` int + `fluids` list and the `heat` double.
+pub(crate) fn carried_payload(saved: &Compound, type_id: &str) -> Compound {
+    let mut payload = saved.clone();
+    payload.insert("id".into(), Tag::String(type_id.into()));
+    payload
+}
+
+/// `BlockDropsEvent` for this generator: put the broken block entity's saved
+/// data on its dropped item, so placing that item restores the FE, the lava
+/// and the heat (vanilla applies `minecraft:block_entity_data` on placement;
+/// [`read`] clamps whatever a doctored payload asks for). A foreign block's
+/// drops are left alone.
+pub(crate) fn carry_drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>, item: ItemKey) {
+    if level.state_block(event.state) != Some(GENERATOR) {
+        return;
+    }
+    let Some(entity) = event.block_entity else {
+        return;
+    };
+    let Some(saved) = level.block_entity_data(entity) else {
+        return;
+    };
+    let mut patch = Compound::new();
+    patch.insert(
+        BLOCK_ENTITY_DATA.into(),
+        Tag::Compound(carried_payload(&saved, GENERATOR_TYPE_ID)),
+    );
+    for drop in event.drops.iter_mut() {
+        if drop.stack.item() == item {
+            let _ = drop.stack.apply_components(&patch);
+        }
+    }
+}
+
+/// The menu data slots the server sends the client screen and the client
+/// tick: `[lava mB, energy permille, heat (tenths of a kelvin), active]`.
+/// Data slots are 16-bit on the wire, so the buffer travels as a permille —
+/// a raw 160,000 FE would wrap. Heat is `temperature * HEAT_CAPACITY`, and
+/// the capacity is 10, so the stored heat already is tenths of a kelvin.
+pub(crate) fn screen_data(state: &HeatGenerator, active: bool) -> Vec<i32> {
+    vec![
+        state.lava.clamp(0, LAVA_CAPACITY),
+        energy_gauge_permille(state.energy),
+        state.heat.round().clamp(0.0, f64::from(i16::MAX)) as i32,
+        i32::from(active),
+    ]
+}
+
+/// The generator menu's layout: a 176x166 panel with the furnace menu's
+/// slot positions (input, fuel, result), of which slot 0 is the fuel slot and
+/// slot 1 the energy slot. The lava gauge and power bar are drawn over the
+/// panel by `screen_draw`; upstream's own energy-slot widget is not drawn.
+pub(crate) fn heat_screen() -> Screen {
+    Screen {
+        width: 176.0,
+        height: 166.0,
+        slots: vec![Some([56.0, 17.0]), Some([56.0, 53.0]), Some([116.0, 35.0])],
+        inventory_y: 84.0,
+        inventory_x: 8.0,
+        own_labels: false,
+        own_background: false,
+        ..Screen::default()
+    }
 }
 
 /// A saved int, 0 when absent or of another type.
@@ -307,6 +411,54 @@ fn consume(host: &dyn Host, stack: &ItemStack) -> Option<ItemStack> {
         .or_else(|| host.item_crafting_remainder(stack))
 }
 
+/// Drain the energy slot's chargeable item into the FE buffer for one tick, as
+/// upstream's `EnergyInventorySlot.fillContainerOrConvert` does: the slot's
+/// stack is held in a scratch place, its `horizon:item_energy` handler (the
+/// item's own provider, so the stored amount and the rate are the item's)
+/// gives what the buffer has room for, and the changed stack goes back into the
+/// slot. A full buffer asks for nothing, so the item is preserved. Answers the
+/// FE moved.
+///
+/// The tick's block entity is out of the world while it ticks, so the slot is
+/// read and written on the payload (`event.entity.items`), not through its own
+/// capability (the parent port's slice-30 route).
+fn drain_energy_slot(
+    host: &mut dyn ServerHost,
+    items: &mut [Option<ItemStack>],
+    energy: &mut HeatGenerator,
+) -> i32 {
+    let Some(stack) = items.get(ENERGY_SLOT).cloned().flatten() else {
+        return 0;
+    };
+    // The payload stack is edited whole, and upstream's tablet stacks to one.
+    if stack.count() != 1 || energy.charge_room() == 0 {
+        return 0;
+    }
+    let asked = u32::try_from(energy.charge_room()).unwrap_or(u32::MAX);
+    let outcome = host.transaction(|host, tx| {
+        let Some(place) = host.scratch_stack(tx, stack.clone()).ok().flatten() else {
+            return Ok::<(u32, Option<ItemStack>), ()>((0, None));
+        };
+        let moved = match place.capability(host, &ITEM_ENERGY) {
+            Some(handler) => handler.extract(host, tx, asked),
+            None => 0,
+        };
+        if moved > asked {
+            // An item that over-answers moves nothing: the scratch write
+            // aborts and the slot keeps its stack.
+            return Err(());
+        }
+        Ok((moved, host.scratch_take(tx, &place)))
+    });
+    let Ok((moved, after)) = outcome else {
+        return 0;
+    };
+    if let Some(after) = after {
+        items[ENERGY_SLOT] = Some(after);
+    }
+    energy.accept_charge(i32::try_from(moved).unwrap_or(i32::MAX))
+}
+
 /// The face a block state's `facing` names: the carried barrel template's
 /// property, which is the direction the generator faces and therefore the side
 /// `TileEntityGenerator` emits from (`ENERGY_SIDES = {RelativeSide.FRONT}`).
@@ -375,41 +527,12 @@ fn to_u32(amount: i32) -> u32 {
     u32::try_from(amount.max(0)).unwrap_or(0)
 }
 
-/// The last comparator strength each generator reported, keyed by dimension
-/// id and position. The pin's `analog_output` hook gets a `&dyn LevelHost`,
-/// which cannot resolve a block entity from a position, so the generator's
-/// own tick mirrors the strength here (the actuallyadditions / ironfurnaces
-/// pattern) and the Part reads the mirror. A change is published with one
-/// `OutputSignal` neighbour update; an equal value costs nothing.
-type SignalCache = HashMap<(String, [i32; 3]), i32>;
-
-static SIGNALS: LazyLock<Mutex<SignalCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn signals() -> MutexGuard<'static, SignalCache> {
-    SIGNALS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The mirrored strength at `pos` in `dimension`, or 0 for a generator that
-/// has not ticked here yet.
-fn signal_at(dimension: &str, pos: [i32; 3]) -> i32 {
-    signals()
-        .get(&(dimension.to_owned(), pos))
-        .copied()
-        .unwrap_or(0)
-        .clamp(0, 15)
-}
-
 /// Recompute the tank's comparator strength, mirror it, and wake the
 /// neighbours when it changes, so a comparator beside the generator re-reads
-/// it. Called once per tick with the tick's final lava amount.
+/// it. Called once per tick with the tick's final lava amount. The mirror
+/// itself is [`crate::signal`], shared with the other generators.
 fn publish_signal(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], lava: i32) {
-    let strength = comparator_strength(lava);
-    let changed = signals().insert((host.dimension().to_owned(), pos), strength) != Some(strength);
-    if changed && let Some(state) = level.block_state(&*host, pos) {
-        let _ = level.update_neighbors(host, pos, state, NeighbourUpdate::OutputSignal);
-    }
+    crate::signal::publish(host, level, pos, comparator_strength(lava));
 }
 
 /// `TileEntityGenerator.setActive`: the block state's `active` property
@@ -418,6 +541,43 @@ fn publish_signal(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], lav
 /// read first, and it keeps the block entity (unlike a `set_block`).
 fn sync_active(host: &mut dyn ServerHost, pos: [i32; 3], active: bool) {
     let _ = host.set_block_property(pos, "active", if active { "true" } else { "false" });
+}
+
+/// Per-position client tick counts, so the smoke and flame particles are
+/// rate-limited (upstream spawns them from the client's random display tick;
+/// a steady cadence at the same average rate reads the same and is testable).
+static CLIENT_TICKS: LazyLock<Mutex<HashMap<[i32; 3], u32>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The looping hum each working generator's client copy is playing, by
+/// position. Started when the copy reads active, stopped when it reads
+/// idle; a copy removed without another tick keeps its loop until the level
+/// changes (the pin has no client block-entity-removed notice — recorded).
+static CLIENT_SOUNDS: LazyLock<Mutex<HashMap<[i32; 3], SoundRef>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// One pseudo-random offset in [0, 1) from a position and a tick count, so
+/// successive particles do not rise from the same point.
+fn scatter(pos: [i32; 3], tick: u32, lane: u32) -> f64 {
+    let mut x = (pos[0] as u32)
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add((pos[1] as u32).wrapping_mul(0x85EB_CA6B))
+        .wrapping_add((pos[2] as u32).wrapping_mul(0xC2B2_AE35))
+        .wrapping_add(tick.wrapping_mul(0x27D4_EB2F))
+        .wrapping_add(lane.wrapping_mul(0x1656_67B1));
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    f64::from(x % 1_000_000) / 1_000_000.0
+}
+
+/// The centre of the block at `pos`, in world coordinates.
+fn centre(pos: [i32; 3]) -> [f64; 3] {
+    [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ]
 }
 
 /// The generator's behaviour: a block entity, ticked on the server.
@@ -437,7 +597,7 @@ impl BlockPart for HeatGeneratorPart {
     /// mirrored for this position.
     fn analog_output(&self, level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
         if level.state_block(event.state) == Some(GENERATOR) {
-            event.output = signal_at(
+            event.output = crate::signal::signal_at(
                 event.dimension.key().id(),
                 [event.pos.x, event.pos.y, event.pos.z],
             );
@@ -461,6 +621,127 @@ impl BlockEntityPart for HeatGeneratorPart {
         event.ticks = true;
     }
 
+    /// `EntityBlock.getTicker` on the client too: the client copy's tick
+    /// starts and stops its hum and adds its particles.
+    fn block_entity_client_ticks(
+        &self,
+        _host: &dyn ClientHost,
+        event: &mut BlockEntityClientTicksEvent<'_>,
+    ) {
+        event.ticks = true;
+    }
+
+    /// Upstream's `GuiHeatGenerator` elements over this port's furnace-slot
+    /// layout: the fuel slot, the lava gauge and the vertical power bar are
+    /// drawn from the menu data the server tick publishes; the energy slot's
+    /// chargeable item is drained by the tick but has no widget of its own.
+    fn screen(&self, _host: &dyn Host, _event: &mut ScreenEvent<'_>) -> Option<Screen> {
+        Some(heat_screen())
+    }
+
+    /// Draw the lava gauge (wide, at the panel's left) and the power bar
+    /// (vertical, at its right) from the data slots `[lava, energy permille,
+    /// heat tenths, active]`, over the panel the layout declares. Both fills
+    /// rise from the bottom of their frames by the permille the runtime
+    /// computed server-side for the energy, and the lava fraction here.
+    fn screen_draw(&self, _host: &dyn ClientHost, event: &mut ScreenDrawEvent<'_>) {
+        let lava = event.data.first().copied().unwrap_or(0);
+        let energy_permille = event.data.get(1).copied().unwrap_or(0);
+        let heat_tenths = event.data.get(2).copied().unwrap_or(0);
+        let [ox, oy] = event.origin;
+        let draw: &mut dyn DrawContext = &mut *event.draw;
+        // The lava gauge: a dark frame with the lava fill rising from its
+        // bottom (upstream's `GuiFluidGauge`, WIDE).
+        let gauge = [ox + 14.0, oy + 18.0, 16.0, 64.0];
+        draw.fill(gauge, 0xFF20_2020);
+        let lava_fill = lava_gauge_permille(lava) as f32 / 1_000.0;
+        let lava_h = 60.0 * lava_fill;
+        if lava_h > 0.0 {
+            draw.fill(
+                [gauge[0] + 2.0, gauge[1] + 64.0 - 2.0 - lava_h, 12.0, lava_h],
+                0xFFE8_5A00,
+            );
+        }
+        // The power bar: a dark frame with the buffer fill rising from its
+        // bottom (upstream's `GuiVerticalPowerBar`).
+        let bar = [ox + 158.0, oy + 15.0, 12.0, 64.0];
+        draw.fill(bar, 0xFF20_2020);
+        let energy_fill = energy_permille.clamp(0, 1_000) as f32 / 1_000.0;
+        let energy_h = 60.0 * energy_fill;
+        if energy_h > 0.0 {
+            draw.fill(
+                [bar[0] + 2.0, bar[1] + 64.0 - 2.0 - energy_h, 8.0, energy_h],
+                0xFFFF_D94A,
+            );
+        }
+        draw.text(
+            &format!("{:.1} K", f64::from(heat_tenths) / 10.0),
+            [ox + 44.0, oy + 86.0],
+            0xFF40_4040,
+            false,
+        );
+    }
+
+    /// The client copy's tick: while it reads active, rise smoke and flame
+    /// from the block (upstream's `AttributeParticleFX` SMOKE + FLAME) and
+    /// play the `tile.generator.heat` hum looping; when it reads idle, stop
+    /// the hum. The data slot it reads is the server tick's `active`.
+    fn block_entity_client_tick(
+        &self,
+        host: &mut dyn ClientHost,
+        event: &mut BlockEntityClientTickEvent<'_>,
+    ) {
+        let pos = event.pos;
+        let active = event.entity.data.get(3) == Some(&1);
+        let mut sounds = CLIENT_SOUNDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active {
+            let playing = sounds
+                .get(&pos)
+                .is_some_and(|sound| sound.state(&*host) != Some(SoundState::Stopped));
+            if !playing {
+                let sound = SoundPlay::at(GENERATOR_SOUND, SoundSource::Blocks, centre(pos))
+                    .looping(SOUND_REPEAT_DELAY);
+                if let Some(started) = host.play_local_sound(&sound, 0) {
+                    sounds.insert(pos, started);
+                }
+            }
+        } else if let Some(sound) = sounds.remove(&pos) {
+            sound.stop(&*host);
+        }
+        drop(sounds);
+        if !active {
+            return;
+        }
+        let tick = {
+            let mut ticks = CLIENT_TICKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = ticks.entry(pos).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        if tick % 9 == 0
+            && let Some(smoke) = SMOKE_PARTICLE.get().copied()
+        {
+            let at = [
+                f64::from(pos[0]) + 0.2 + 0.6 * scatter(pos, tick, 1),
+                f64::from(pos[1]) + 1.05,
+                f64::from(pos[2]) + 0.2 + 0.6 * scatter(pos, tick, 2),
+            ];
+            host.add_particle(&ParticleOptions::simple(smoke), at, [0.0, 0.04, 0.0]);
+        }
+        if tick % 13 == 0 {
+            let at = [
+                f64::from(pos[0]) + 0.2 + 0.6 * scatter(pos, tick, 3),
+                f64::from(pos[1]) + 0.9,
+                f64::from(pos[2]) + 0.2 + 0.6 * scatter(pos, tick, 4),
+            ];
+            host.flame_particle(at, false);
+        }
+    }
+
     /// One server tick: load one fuel item into the lava tank when it fits, then
     /// run the generator's tick. The payload is left `Changed` only when
     /// something moved, so an idle generator does not dirty its chunk every tick
@@ -482,6 +763,9 @@ impl BlockEntityPart for HeatGeneratorPart {
         if let Some((fluid, amount)) = tank_entry(&saved) {
             state.lava = lava_in(&fluid, amount);
         }
+        // Upstream ticks its energy slot before the generator's own update: a
+        // chargeable item there tops the buffer up first.
+        drain_energy_slot(host, &mut event.entity.items, &mut state);
         let mut fuel_used = false;
         if let Some(stack) = event.entity.items[FUEL_SLOT].clone()
             && state.accept_fuel(burn_time(host, &stack))
@@ -503,8 +787,48 @@ impl BlockEntityPart for HeatGeneratorPart {
         if let Tag::Compound(nbt) = saved {
             event.entity.nbt = nbt;
         }
-        if !resized && !fuel_used && state == before {
+        // The client copy's screen data and its hum/particles key off this:
+        // publish it whenever it moved, and keep the reply Changed then.
+        let data = screen_data(&state, tick.active());
+        let data_changed = event.entity.data != data;
+        if data_changed {
+            event.entity.data = data;
+        }
+        if !resized && !fuel_used && !data_changed && state == before {
             *event.reply = BlockEntityTickReply::Unchanged;
+        }
+    }
+}
+
+/// The heat generator's menu rules: the furnace menu's second container slot
+/// is the energy slot (upstream's `EnergyInventorySlot`), but its vanilla role
+/// is the fuel slot, whose rule refuses a chargeable item and accepts fuel.
+/// The mod rule is upstream's: only an item answering `horizon:item_energy`
+/// goes in, one per slot (`covers` asks the capability registration by item,
+/// the question a menu rule can ask without a place or a transaction), and the
+/// tick drains what it holds into the buffer. Other menus, the player's slots
+/// and every other block keep the engine's own answer.
+pub(crate) struct HeatGeneratorMenu;
+
+#[mod_api::horizon_part]
+impl MenuPart for HeatGeneratorMenu {
+    fn menu_slot_rules(&self, host: &dyn Host, event: &mut MenuSlotRulesEvent<'_>) {
+        if event.menu != MENU || event.container != MenuContainer::Main || event.slot != ENERGY_SLOT
+        {
+            return;
+        }
+        // The furnace menu is shared with vanilla furnaces: rule only this
+        // generator's own block entity, named by the menu's block position.
+        let Some(pos) = event.context.pos else {
+            return;
+        };
+        let ours = host
+            .level(host.dimension())
+            .and_then(|level| level.block(host, pos))
+            .is_some_and(|block| block.id(host) == GENERATOR);
+        if ours {
+            event.may_place = ITEM_ENERGY.covers(host, event.stack.item());
+            event.max_stack = 1;
         }
     }
 }
@@ -522,13 +846,21 @@ mod tests {
              slot count differs from the container's, and no one-slot \
              vanilla menu exists"
         );
-        assert_eq!(container.inputs, vec![FUEL_SLOT], "fuel may be inserted");
-        assert_eq!(container.outputs, vec![FUEL_SLOT], "and taken back out");
+        assert_eq!(
+            container.inputs,
+            vec![FUEL_SLOT, ENERGY_SLOT],
+            "fuel and the energy slot's tablet may be inserted"
+        );
+        assert_eq!(
+            container.outputs,
+            vec![FUEL_SLOT, ENERGY_SLOT],
+            "and taken back out"
+        );
         assert_eq!(
             container.faces,
             std::array::from_fn(|_| vec![FUEL_SLOT]),
-            "automation reaches the fuel slot from every face: there is no \
-             side configuration, and the other two menu slots are inert"
+            "automation reaches only the fuel slot from every face: there is \
+             no side configuration, and the energy slot is the menu's"
         );
         assert_eq!(
             container.menu,
@@ -536,6 +868,7 @@ mod tests {
             "the fuel slot shows in the vanilla furnace menu when the block is used"
         );
         assert_eq!(MENU, "minecraft:furnace", "the parent mekanism shape");
+        assert_eq!(ENERGY_SLOT, 1, "the energy slot is the menu's second");
     }
 
     #[test]
@@ -640,6 +973,69 @@ mod tests {
                 .line(459)
                 .ends_with(", burning true, facing north, fuel minecraft:coal x55, t=459"),
             "a loaded fuel slot prints its item and count"
+        );
+    }
+
+    #[test]
+    fn a_broken_generators_payload_restores_its_state_clamped() {
+        // The item a broken generator drops carries its saved compound as
+        // vanilla's `minecraft:block_entity_data`, tagged with the block
+        // entity's type id; placing it applies that compound, and `read`
+        // clamps what a doctored payload asks for.
+        let mut tag = Tag::Compound(Compound::new());
+        write(
+            &mut tag,
+            &HeatGenerator::from_saved(160_000, 10_730, 6_755.0),
+            0,
+            false,
+        );
+        let Tag::Compound(compound) = &tag else {
+            panic!("a written save is a compound");
+        };
+        let payload = carried_payload(compound, GENERATOR_TYPE_ID);
+        assert_eq!(
+            Tag::Compound(payload.clone()).get("id"),
+            Some(&Tag::String(GENERATOR_TYPE_ID.into())),
+            "the payload names the block entity it may be loaded into"
+        );
+        assert_eq!(
+            read(&Tag::Compound(payload)),
+            HeatGenerator::from_saved(160_000, 10_730, 6_755.0),
+            "FE, lava and heat come back off the dropped item"
+        );
+        let mut forged = Compound::new();
+        forged.insert("energy".into(), Tag::Int(999_999));
+        forged.insert("lava".into(), Tag::Int(999_999));
+        forged.insert(
+            "heat".into(),
+            Tag::Double(HeatGenerator::new().heat.to_bits()),
+        );
+        let restored = read(&Tag::Compound(carried_payload(&forged, GENERATOR_TYPE_ID)));
+        assert_eq!(
+            restored.energy, CAPACITY,
+            "a doctored buffer clamps to full"
+        );
+        assert_eq!(
+            restored.lava, LAVA_CAPACITY,
+            "a doctored tank clamps to full"
+        );
+    }
+
+    #[test]
+    fn the_screen_data_carries_the_gauges_within_the_wire_range() {
+        let state = HeatGenerator::from_saved(80_000, 12_000, 6_755.0);
+        let data = screen_data(&state, true);
+        assert_eq!(
+            data,
+            vec![12_000, 500, 6_755, 1],
+            "lava mB, energy permille, heat x10, active — every slot fits the \
+             16-bit wire (a raw 80,000 FE would wrap)"
+        );
+        assert!(
+            screen_data(&HeatGenerator::new(), false)
+                .iter()
+                .all(|value| *value >= 0 && *value <= i16::MAX as i32),
+            "an idle generator's data also fits"
         );
     }
 

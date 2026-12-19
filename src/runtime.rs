@@ -236,6 +236,24 @@ impl HeatGenerator {
         moved
     }
 
+    /// The room the FE buffer has for a charge from the energy slot: what a
+    /// chargeable item there may give. Upstream asks the machine's energy
+    /// container for `getNeeded()`: a full buffer asks for nothing, so the item
+    /// in the slot is preserved instead of drained.
+    #[must_use]
+    pub fn charge_room(&self) -> i32 {
+        CAPACITY - self.energy.clamp(0, CAPACITY)
+    }
+
+    /// Take FE a chargeable item in the energy slot gave: clamped to the
+    /// buffer's room, so an item that over-answers cannot overfill it. Answers
+    /// how much was accepted.
+    pub fn accept_charge(&mut self, offered: i32) -> i32 {
+        let moved = offered.clamp(0, self.charge_room());
+        self.energy = (self.energy.max(0) + moved).min(CAPACITY);
+        moved
+    }
+
     /// `ITileHeatHandler.simulateEnvironment`: each face leaks
     /// `(temperature - ambient) / (air + insulation + conduction)` kelvin of
     /// the capacitor's heat.
@@ -289,6 +307,20 @@ pub fn comparator_strength(lava: i32) -> i32 {
     } else {
         1 + (14 * lava) / LAVA_CAPACITY
     }
+}
+
+/// The lava gauge's fill in permille (0..=1000): what `GuiFluidGauge` draws
+/// for a tank holding `lava` mB of its 24,000.
+#[must_use]
+pub fn lava_gauge_permille(lava: i32) -> i32 {
+    lava.clamp(0, LAVA_CAPACITY) * 1_000 / LAVA_CAPACITY
+}
+
+/// The vertical power bar's fill in permille (0..=1000): `GuiVerticalPowerBar`
+/// for a buffer holding `energy` FE of its 160,000.
+#[must_use]
+pub fn energy_gauge_permille(energy: i32) -> i32 {
+    energy.clamp(0, CAPACITY) * 1_000 / CAPACITY
 }
 
 /// The lava a tank entry contributes: its amount clamped to the tank when it
@@ -523,6 +555,40 @@ pub const WIND_GENERATION_MIN_Y: i32 = 24;
 /// `TileEntityGenerator.updateMaxOutputRaw` doubles the constructor's
 /// supplier value, which for wind is `windGenerationMax` (480), so 960 FE/t.
 pub const WIND_MAX_OUTPUT: i32 = WIND_GENERATION_MAX * 2;
+
+/// Distribute an emitter's total output across the sides that can accept it,
+/// as upstream's `EmitUtils.sendToAcceptors` splits `maxOutput`: an even share
+/// per acceptor, the remainder to the earlier sides, and a side that cannot
+/// take its share leaves the excess to the others. `rooms` is each side's free
+/// space in the same order; the returned shares never exceed `amount` in total
+/// or a side's room.
+#[must_use]
+pub fn split_emit(amount: i32, rooms: &[i32]) -> Vec<i32> {
+    let mut shares = vec![0; rooms.len()];
+    let mut left = amount.max(0);
+    let mut open: Vec<usize> = (0..rooms.len()).filter(|&i| rooms[i] > 0).collect();
+    while left > 0 && !open.is_empty() {
+        let share = left / open.len() as i32;
+        let remainder = left % open.len() as i32;
+        let mut moved = 0;
+        let mut still_open = Vec::with_capacity(open.len());
+        for (n, &i) in open.iter().enumerate() {
+            let want = share + if (n as i32) < remainder { 1 } else { 0 };
+            let give = want.min(rooms[i] - shares[i]).max(0);
+            shares[i] += give;
+            moved += give;
+            if shares[i] < rooms[i] {
+                still_open.push(i);
+            }
+        }
+        left -= moved;
+        if moved == 0 {
+            break;
+        }
+        open = still_open;
+    }
+    shares
+}
 
 /// What the world offers a wind generator one tick: the block's height, the
 /// level's build heights and logical height (the clamps of
@@ -865,12 +931,403 @@ impl AdvancedSolarGenerator {
         self.energy.min(max_output.max(0)).min(room.max(0)).max(0)
     }
 
+    /// The per-side offers for one emit: upstream hands `getMaxOutput` to
+    /// `CableUtils.emit` ONCE for `ENERGY_SIDES = {FRONT, BOTTOM}` and
+    /// `EmitUtils.sendToAcceptors` splits that total fairly across the
+    /// acceptor handlers, so the doubled average peak is not a cap per side.
+    /// `rooms` is each side's free space in that order.
+    #[must_use]
+    pub fn emit_shares(&self, max_output: i32, rooms: &[i32]) -> Vec<i32> {
+        split_emit(self.output_offer(i32::MAX, max_output), rooms)
+    }
+
     /// Take the FE the acceptor accepted out of the buffer.
     pub fn emit(&mut self, accepted: i32) -> i32 {
         let moved = accepted.clamp(0, self.energy.max(0));
         self.energy -= moved;
         moved
     }
+}
+
+/// The Bio Generator's FE buffer capacity (`storage.bioGenerator`, 160,000
+/// FE in `GeneratorsStorageConfig`).
+pub const BIO_CAPACITY: i32 = 160_000;
+
+/// The Bio Generator's production (`bioGeneration`, 350 FE/t in
+/// `GeneratorsConfig`: `CachedLongValue.definePositive(..., 350L)`).
+pub const BIO_GENERATION: i32 = 350;
+
+/// The bio fuel tank's capacity (`bioTankCapacity`, 24 buckets: the config's
+/// `tankCapacity` default `24 * FluidType.BUCKET_VOLUME`).
+pub const BIO_TANK_CAPACITY: i32 = 24_000;
+
+/// The most FE a side may take from the bio generator:
+/// `TileEntityGenerator.updateMaxOutputRaw` doubles `bioGeneration`.
+pub const BIO_MAX_OUTPUT: i32 = BIO_GENERATION * 2;
+
+/// Bioethanol (mB) one `c:fuels/bio` item becomes
+/// (`FluidFuelInventorySlot.forFuel`: `200`).
+pub const BIO_FUEL_PER_ITEM: i32 = 200;
+
+/// Bioethanol (mB) one `c:fuels/block/bio` item becomes (`200 * 9`).
+pub const BIO_FUEL_PER_BLOCK: i32 = 200 * 9;
+
+/// Bioethanol (mB) the generator burns a tick: one
+/// (`bioFuelTank.shrinkStack(1)` beside one `bioGeneration` insert).
+pub const BIO_FUEL_PER_TICK: i32 = 1;
+
+/// The bio fuel value of an item: upstream's fuel-value lambda reads the
+/// item tags `c:fuels/bio` (200 mB) then `c:fuels/block/bio` (1,800 mB), the
+/// first branch winning; an item in neither is not fuel (0).
+#[must_use]
+pub fn fuel_value(bio: bool, block_bio: bool) -> i32 {
+    if bio {
+        BIO_FUEL_PER_ITEM
+    } else if block_bio {
+        BIO_FUEL_PER_BLOCK
+    } else {
+        0
+    }
+}
+
+/// What one bio tick did: the FE that reached the buffer and whether a mB of
+/// bioethanol was burned.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BioTick {
+    /// FE added to the buffer this tick (`bioGeneration` when it burned).
+    pub produced: i32,
+    /// Whether a mB of bioethanol was burned this tick.
+    pub burned: bool,
+}
+
+impl BioTick {
+    /// Whether this tick makes the generator the `active` block:
+    /// `setActive(true)` runs exactly when the burn inserted.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.burned
+    }
+}
+
+/// A Bio Generator: its bioethanol tank and its FE buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BioGenerator {
+    /// Stored FE, the int `energy` in the block entity's saved compound.
+    pub energy: i32,
+    /// Stored bioethanol in mB (upstream's `bioFuelTank`).
+    pub biofuel: i32,
+}
+
+impl BioGenerator {
+    /// A generator with an empty tank and an empty buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            energy: 0,
+            biofuel: 0,
+        }
+    }
+
+    /// A generator read back from a saved compound, clamped to both stores.
+    #[must_use]
+    pub fn from_saved(energy: i32, biofuel: i32) -> Self {
+        Self {
+            energy: energy.clamp(0, BIO_CAPACITY),
+            biofuel: biofuel.clamp(0, BIO_TANK_CAPACITY),
+        }
+    }
+
+    /// `FluidFuelInventorySlot.fillOrBurn`'s conversion: one item becomes its
+    /// fuel amount only when the whole amount fits the tank. Answers whether
+    /// it was converted.
+    pub fn accept_fuel(&mut self, fuel_mb: i32) -> bool {
+        let needed = BIO_TANK_CAPACITY - self.biofuel;
+        if fuel_mb > 0 && fuel_mb <= needed {
+            self.biofuel += fuel_mb;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// One server tick (`TileEntityBioGenerator.onUpdateServer`): with fuel in
+    /// the tank and room for the whole `bioGeneration` in the buffer, one mB
+    /// burns into 350 FE. The insertion is all-or-nothing, so a buffer with
+    /// 349 free burns nothing.
+    pub fn tick(&mut self) -> BioTick {
+        if self.biofuel <= 0 || self.energy > BIO_CAPACITY - BIO_GENERATION {
+            return BioTick::default();
+        }
+        self.biofuel -= BIO_FUEL_PER_TICK;
+        self.energy += BIO_GENERATION;
+        BioTick {
+            produced: BIO_GENERATION,
+            burned: true,
+        }
+    }
+
+    /// What this tick offers an emitting side: the buffer, capped by the
+    /// output rate and by the room the acceptor has.
+    #[must_use]
+    pub fn output_offer(&self, room: i32, max_output: i32) -> i32 {
+        self.energy.min(max_output.max(0)).min(room.max(0)).max(0)
+    }
+
+    /// Take the FE the acceptor accepted out of the buffer.
+    pub fn emit(&mut self, accepted: i32) -> i32 {
+        let moved = accepted.clamp(0, self.energy.max(0));
+        self.energy -= moved;
+        moved
+    }
+}
+
+/// The comparator strength of the bioethanol tank:
+/// `Mth.lerpDiscrete(amount / capacity, 0, 15)` = `floor(amount x 15 / capacity)`.
+#[must_use]
+pub fn bio_comparator_strength(biofuel: i32) -> i32 {
+    if biofuel <= 0 {
+        return 0;
+    }
+    (i64::from(biofuel.min(BIO_TANK_CAPACITY)) * 15 / i64::from(BIO_TANK_CAPACITY)) as i32
+}
+
+/// The Gas-Burning Generator's FE buffer capacity: `1_000 x
+/// ChemicalUtil.hydrogenEnergyDensity()` = `1_000 x 200` FE
+/// (`GeneratorsBlockTypes` GAS_BURNING_GENERATOR's `.withEnergyConfig`).
+pub const GAS_CAPACITY: i32 = 200_000;
+
+/// The gas fuel tank's capacity in mB (`gbgTankCapacity`: `tankCapacity`
+/// default 18,000 in `GeneratorsConfig`).
+pub const GAS_TANK_CAPACITY: i32 = 18_000;
+
+/// The 256 in `getToUse`'s `ceil(256 x stored / capacity)` cap: the most burn
+/// ticks one tick may consume.
+pub const GAS_BURN_TICKS_PER_TICK: i32 = 256;
+
+/// A chemical fuel's data-map entry (`ChemicalFuel`: `burnTicks` and
+/// `energyPerTick`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChemicalFuel {
+    /// Ticks one mB burns for (`burnTicks`).
+    pub burn_ticks: i32,
+    /// FE made each burning tick (`energyPerTick`).
+    pub energy_per_tick: i32,
+}
+
+impl ChemicalFuel {
+    /// The FE one mB is worth (`energyDensity = energyPerTick x burnTicks`).
+    #[must_use]
+    pub fn energy_density(self) -> i32 {
+        self.energy_per_tick.saturating_mul(self.burn_ticks)
+    }
+}
+
+/// Hydrogen's fuel, from the parent jar's `ChemicalFuel` data map
+/// (`chemical_attribute_fuel.json`: `burn_time` 1, `energy` 200).
+pub const HYDROGEN_FUEL: ChemicalFuel = ChemicalFuel {
+    burn_ticks: 1,
+    energy_per_tick: 200,
+};
+
+/// The gas generator's baseline output: `ChemicalUtil.hydrogenEnergyPerTick()`
+/// doubled by `TileEntityGenerator.updateMaxOutputRaw`.
+pub const GAS_BASE_OUTPUT: i32 = HYDROGEN_FUEL.energy_per_tick * 2;
+
+/// The two fuels the parent jar's `chemical_attribute_fuel.json` defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GasFuel {
+    /// `mekanism:hydrogen`: `burn_time` 1, `energy` 200.
+    Hydrogen,
+    /// `mekanism:ethene`: `burn_time` 40, `energy` 705 (the data map's
+    /// `energy` is `ChemicalFuel.energyPerTick` itself, so 705 FE/t).
+    Ethene,
+}
+
+impl GasFuel {
+    /// Every fuel, in the data map's order.
+    pub const ALL: [Self; 2] = [Self::Hydrogen, Self::Ethene];
+
+    /// The chemical id the data map keys it by.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Hydrogen => "mekanism:hydrogen",
+            Self::Ethene => "mekanism:ethene",
+        }
+    }
+
+    /// The fuel a chemical id names, or `None` when it carries no
+    /// `ChemicalFuel`.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|fuel| fuel.id() == id)
+    }
+
+    /// Its data-map entry.
+    #[must_use]
+    pub fn fuel(self) -> ChemicalFuel {
+        match self {
+            Self::Hydrogen => HYDROGEN_FUEL,
+            Self::Ethene => ChemicalFuel {
+                burn_ticks: 40,
+                energy_per_tick: 705,
+            },
+        }
+    }
+}
+
+/// The burn state a saved gas generator carries: the remainder of the mB
+/// being burned, the cycle it belongs to and the last read rate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Burn {
+    /// Burn ticks left over from the last mB (`TileEntityGasGenerator.burnTicks`).
+    pub ticks: i32,
+    /// Burn ticks one mB lasts (`maxBurnTicks`).
+    pub max_ticks: i32,
+    /// FE a burning tick makes (`generationRate`).
+    pub rate: i32,
+}
+
+/// What one gas tick did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GasTick {
+    /// FE added to the buffer this tick.
+    pub produced: i32,
+    /// Burn ticks consumed this tick (upstream's `toUse`).
+    pub used: i32,
+    /// Whether the generator entered its burning branch (`setActive(true)`).
+    pub active: bool,
+}
+
+/// A Gas-Burning Generator: its chemical tank, its burn state and its FE
+/// buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GasGenerator {
+    /// Stored FE, the int `energy` in the block entity's saved compound.
+    pub energy: i32,
+    /// Stored chemical in mB (`fuelTank`).
+    pub gas: i32,
+    /// The chemical in the tank, when it carries a `ChemicalFuel`.
+    pub fuel: Option<GasFuel>,
+    /// The burn remainder, its cycle and the last read rate.
+    pub burn: Burn,
+}
+
+impl GasGenerator {
+    /// A generator with an empty tank and an empty buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A generator read back from a saved compound, clamped to its stores.
+    #[must_use]
+    pub fn from_saved(energy: i32, gas: i32, fuel: Option<GasFuel>, burn: Burn) -> Self {
+        let max_ticks = burn.max_ticks.max(0);
+        let gas = gas.clamp(0, GAS_TANK_CAPACITY);
+        Self {
+            energy: energy.clamp(0, GAS_CAPACITY),
+            gas,
+            fuel: fuel.filter(|_| gas > 0),
+            burn: Burn {
+                ticks: burn.ticks.clamp(0, max_ticks),
+                max_ticks,
+                rate: burn.rate.max(0),
+            },
+        }
+    }
+
+    /// Set the tank to `amount` mB of `fuel` (the harness control: upstream
+    /// fills it from a chemical item slot, which has no item in this game).
+    pub fn set_tank(&mut self, amount: i32, fuel: GasFuel) {
+        self.gas = amount.clamp(0, GAS_TANK_CAPACITY);
+        self.fuel = (self.gas > 0).then_some(fuel);
+        self.burn.ticks = 0;
+    }
+
+    /// `getToUse`: the burn ticks this tick may consume, capped by the tank's
+    /// own burn ticks, by the 256 scale of its fill and by the buffer's room.
+    fn to_use(self, needed: i32) -> i32 {
+        if self.burn.rate == 0 || self.gas <= 0 {
+            return 0;
+        }
+        let by_fill = (f64::from(GAS_BURN_TICKS_PER_TICK) * f64::from(self.gas)
+            / f64::from(GAS_TANK_CAPACITY))
+        .ceil();
+        let held =
+            i64::from(self.burn.max_ticks) * i64::from(self.gas) + i64::from(self.burn.ticks);
+        // MathUtils.clampToLong(needed / (double) rate): truncation.
+        let by_room = (f64::from(needed) / f64::from(self.burn.rate)) as i64;
+        (by_fill as i64)
+            .min(held)
+            .min(by_room)
+            .clamp(0, i64::from(i32::MAX)) as i32
+    }
+
+    /// One server tick (`TileEntityGasGenerator.onUpdateServer`): while the
+    /// tank holds a fuel and the buffer can take a whole `rate`, consume up to
+    /// `getToUse` burn ticks and add `rate x toUse` FE, carrying the rest of
+    /// the mB in the burn remainder.
+    pub fn tick(&mut self) -> GasTick {
+        let Some(fuel) = self.fuel.filter(|_| self.gas > 0) else {
+            if self.gas <= 0 && self.burn.ticks == 0 {
+                self.burn = Burn::default();
+            }
+            return GasTick::default();
+        };
+        let needed = GAS_CAPACITY - self.energy;
+        // The energy insert is simulated for the whole rate first.
+        if needed < self.burn.rate {
+            return GasTick::default();
+        }
+        let data = fuel.fuel();
+        self.burn.max_ticks = data.burn_ticks.max(1);
+        self.burn.rate = data.energy_per_tick;
+        let used = self.to_use(needed);
+        let produced = self.burn.rate.saturating_mul(used);
+        let total = i64::from(self.burn.ticks)
+            + i64::from(self.gas) * i64::from(self.burn.max_ticks)
+            - i64::from(used);
+        self.energy = (self.energy + produced).min(GAS_CAPACITY);
+        self.gas = (total / i64::from(self.burn.max_ticks)) as i32;
+        self.burn.ticks = (total % i64::from(self.burn.max_ticks)) as i32;
+        GasTick {
+            produced,
+            used,
+            active: true,
+        }
+    }
+
+    /// What this tick offers an emitting side: the buffer, capped by the
+    /// output rate and by the room the acceptor has.
+    #[must_use]
+    pub fn output_offer(&self, room: i32, max_output: i32) -> i32 {
+        self.energy.min(max_output.max(0)).min(room.max(0)).max(0)
+    }
+
+    /// Take the FE the acceptor accepted out of the buffer.
+    pub fn emit(&mut self, accepted: i32) -> i32 {
+        let moved = accepted.clamp(0, self.energy.max(0));
+        self.energy -= moved;
+        moved
+    }
+
+    /// The emit cap this tick: `updateMaxOutputRaw(max(hydrogenEnergyPerTick,
+    /// toUseGeneration))`, i.e. twice that maximum.
+    #[must_use]
+    pub fn max_output(&self, produced: i32) -> i32 {
+        2 * HYDROGEN_FUEL.energy_per_tick.max(produced)
+    }
+}
+
+/// The comparator strength of the gas tank:
+/// `Mth.lerpDiscrete(amount / capacity, 0, 15)` = `floor(amount x 15 / capacity)`.
+#[must_use]
+pub fn gas_comparator_strength(gas: i32) -> i32 {
+    if gas <= 0 {
+        return 0;
+    }
+    (i64::from(gas.min(GAS_TANK_CAPACITY)) * 15 / i64::from(GAS_TANK_CAPACITY)) as i32
 }
 
 #[cfg(test)]
@@ -880,6 +1337,36 @@ mod tests {
     /// One tick with no lava beside the block and a 300 K ambient.
     fn plain() -> Environment {
         Environment::default()
+    }
+
+    #[test]
+    fn the_gauges_read_their_fill_in_permille() {
+        assert_eq!(lava_gauge_permille(0), 0, "an empty tank's gauge is empty");
+        assert_eq!(lava_gauge_permille(12_000), 500, "half a tank is half");
+        assert_eq!(
+            lava_gauge_permille(LAVA_CAPACITY),
+            1_000,
+            "a full tank is full"
+        );
+        assert_eq!(
+            lava_gauge_permille(LAVA_CAPACITY + 1),
+            1_000,
+            "an over-full reading clamps to full, never past the gauge"
+        );
+        assert_eq!(
+            lava_gauge_permille(-5),
+            0,
+            "a negative reading clamps to empty"
+        );
+        assert_eq!(energy_gauge_permille(0), 0);
+        assert_eq!(energy_gauge_permille(80_000), 500);
+        assert_eq!(energy_gauge_permille(CAPACITY), 1_000);
+        assert_eq!(
+            energy_gauge_permille(CAPACITY * 2),
+            1_000,
+            "clamped like lava"
+        );
+        assert_eq!(energy_gauge_permille(-1), 0);
     }
 
     #[test]
@@ -1177,6 +1664,41 @@ mod tests {
     }
 
     #[test]
+    fn the_energy_slot_asks_only_for_the_buffers_room_and_cannot_overfill() {
+        let mut generator = HeatGenerator::new();
+        assert_eq!(
+            generator.charge_room(),
+            CAPACITY,
+            "an empty buffer offers its whole capacity to a chargeable item"
+        );
+        assert_eq!(
+            generator.accept_charge(12_345),
+            12_345,
+            "the charge the item gave reaches the buffer"
+        );
+        assert_eq!(generator.energy, 12_345);
+        generator.energy = CAPACITY - 1_000;
+        assert_eq!(generator.charge_room(), 1_000);
+        assert_eq!(
+            generator.accept_charge(5_000),
+            1_000,
+            "an item that over-answers cannot overfill the buffer"
+        );
+        assert_eq!(generator.energy, CAPACITY);
+        assert_eq!(generator.charge_room(), 0, "a full buffer asks for nothing");
+        assert_eq!(
+            generator.accept_charge(5_000),
+            0,
+            "a full buffer takes nothing: the energy slot preserves the item"
+        );
+        assert_eq!(
+            generator.accept_charge(-5),
+            0,
+            "a negative charge gives nothing"
+        );
+    }
+
+    #[test]
     fn a_readout_needs_an_operator_reach_or_the_same_level() {
         assert!(may_inspect(true, false, f64::MAX), "an operator");
         assert!(may_inspect(false, true, 3.0), "a player in reach");
@@ -1452,6 +1974,46 @@ mod tests {
     }
 
     #[test]
+    fn emitting_splits_the_doubled_max_output_across_the_acceptor_sides() {
+        // TileEntityGenerator hands CableUtils.emit maxOutput (960) ONCE for
+        // all of ENERGY_SIDES, and EmitUtils.sendToAcceptors splits that total
+        // fairly among the handlers: two accepting sides get 480 each, not
+        // 960 each.
+        assert_eq!(split_emit(960, &[i32::MAX, i32::MAX]), vec![480, 480]);
+        assert_eq!(
+            split_emit(960, &[i32::MAX]),
+            vec![960],
+            "one acceptor takes the whole output"
+        );
+        assert_eq!(
+            split_emit(960, &[100, i32::MAX]),
+            vec![100, 860],
+            "a side with less room passes the excess to the other"
+        );
+        assert_eq!(
+            split_emit(961, &[i32::MAX, i32::MAX]),
+            vec![481, 480],
+            "the remainder goes to the earlier side"
+        );
+        assert_eq!(
+            split_emit(500, &[i32::MAX, i32::MAX]),
+            vec![250, 250],
+            "a short buffer is split too"
+        );
+        assert_eq!(
+            split_emit(1_000, &[10, 20]),
+            vec![10, 20],
+            "never more than the room"
+        );
+        assert_eq!(split_emit(0, &[i32::MAX, i32::MAX]), vec![0, 0]);
+        assert_eq!(
+            split_emit(960, &[0, 0]),
+            vec![0, 0],
+            "no room, nothing sent"
+        );
+    }
+
+    #[test]
     fn only_lava_fills_the_lava_tank() {
         assert!(is_lava(LAVA_FLUID), "the tank takes its own fluid");
         assert!(!is_lava("minecraft:water"), "and refuses any other");
@@ -1641,5 +2203,3888 @@ mod tests {
             "the emit cap is the doubled average peak"
         );
         assert_eq!(generator.energy, 472);
+    }
+
+    #[test]
+    fn the_advanced_doubled_max_output_is_one_total_split_across_the_sides() {
+        // EmitUtils.sendToAcceptors: the doubled average peak the advanced
+        // generator hands CableUtils.emit is split across the {FRONT, BOTTOM}
+        // handlers, not offered to each. A side with no room leaves its share
+        // to the other, and the buffer caps the total.
+        let generator = AdvancedSolarGenerator::from_saved(120_000);
+        assert_eq!(
+            generator.emit_shares(528, &[i32::MAX, i32::MAX]),
+            vec![264, 264],
+            "two accepting sides take half the 528 FE/t total each"
+        );
+        assert_eq!(
+            generator.emit_shares(528, &[i32::MAX]),
+            vec![528],
+            "one acceptor takes the whole total"
+        );
+        assert_eq!(
+            generator.emit_shares(528, &[100, i32::MAX]),
+            vec![100, 428],
+            "a side that cannot take its share leaves the excess to the other"
+        );
+        assert_eq!(
+            generator.emit_shares(528, &[0, 0]),
+            vec![0, 0],
+            "no room, nothing to move"
+        );
+        let low = AdvancedSolarGenerator::from_saved(300);
+        assert_eq!(
+            low.emit_shares(528, &[i32::MAX, i32::MAX]),
+            vec![150, 150],
+            "the buffer caps the total, not each side"
+        );
+        let mut draining = AdvancedSolarGenerator::from_saved(1_000);
+        for share in draining.emit_shares(528, &[i32::MAX, i32::MAX]) {
+            draining.emit(share);
+        }
+        assert_eq!(
+            draining.energy, 472,
+            "taking both shares moves 528 once, not twice"
+        );
+    }
+
+    #[test]
+    fn a_bio_fuel_item_is_200_mb_and_a_block_is_1800() {
+        // FluidFuelInventorySlot.forFuel: 200 for c:fuels/bio,
+        // 200 x 9 for c:fuels/block/bio, 0 otherwise (the first branch wins).
+        assert_eq!(BIO_FUEL_PER_ITEM, 200);
+        assert_eq!(BIO_FUEL_PER_BLOCK, 1_800, "200 x 9");
+        assert_eq!(fuel_value(true, false), BIO_FUEL_PER_ITEM);
+        assert_eq!(fuel_value(false, true), BIO_FUEL_PER_BLOCK);
+        assert_eq!(fuel_value(true, true), BIO_FUEL_PER_ITEM);
+        assert_eq!(fuel_value(false, false), 0);
+    }
+
+    #[test]
+    fn the_fuel_slot_takes_only_a_whole_fuel_amount_that_fits() {
+        let mut generator = BioGenerator::new();
+        assert!(generator.accept_fuel(BIO_FUEL_PER_ITEM));
+        assert_eq!(generator.biofuel, 200);
+        assert!(
+            !generator.accept_fuel(BIO_TANK_CAPACITY),
+            "no room for the whole amount: fillOrBurn refuses it"
+        );
+        assert_eq!(generator.biofuel, 200, "a refused amount adds nothing");
+        assert!(
+            generator.accept_fuel(BIO_TANK_CAPACITY - 200),
+            "the exact remaining room fits"
+        );
+        assert_eq!(generator.biofuel, BIO_TANK_CAPACITY);
+    }
+
+    #[test]
+    fn burning_one_mb_makes_the_jars_350_fe() {
+        // GeneratorsConfig.bioGeneration default 350L.
+        assert_eq!(BIO_GENERATION, 350);
+        let mut generator = BioGenerator::from_saved(0, 10);
+        let tick = generator.tick();
+        assert!(tick.burned);
+        assert_eq!(tick.produced, BIO_GENERATION);
+        assert!(tick.active(), "a burning generator is the active block");
+        assert_eq!(generator.biofuel, 9, "one mB burned");
+        assert_eq!(generator.energy, 350);
+    }
+
+    #[test]
+    fn no_fuel_no_production() {
+        let mut generator = BioGenerator::new();
+        let tick = generator.tick();
+        assert!(!tick.burned);
+        assert_eq!(tick.produced, 0);
+        assert!(!tick.active());
+        assert_eq!(generator.biofuel, 0);
+        assert_eq!(generator.energy, 0);
+    }
+
+    #[test]
+    fn a_buffer_without_room_for_all_350_burns_nothing() {
+        // getEnergyContainer().insert(350, SIMULATE) == 0 needs room for the
+        // whole amount, not merely some: 349 free holds no burn.
+        let mut almost = BioGenerator::from_saved(BIO_CAPACITY - 349, 10);
+        let tick = almost.tick();
+        assert!(!tick.burned);
+        assert_eq!(tick.produced, 0);
+        assert_eq!(almost.biofuel, 10, "the fuel is kept");
+        let mut exact = BioGenerator::from_saved(BIO_CAPACITY - 350, 10);
+        let tick = exact.tick();
+        assert!(tick.burned, "exactly 350 free holds one burn");
+        assert_eq!(exact.energy, BIO_CAPACITY);
+        let mut full = BioGenerator::from_saved(BIO_CAPACITY, 10);
+        let tick = full.tick();
+        assert!(!tick.burned);
+        assert!(!tick.active(), "a full buffer is inactive");
+        assert_eq!(full.energy, BIO_CAPACITY);
+    }
+
+    #[test]
+    fn a_bio_generator_reads_back_from_saved_clamped() {
+        let generator = BioGenerator::from_saved(BIO_CAPACITY + 1, BIO_TANK_CAPACITY + 1);
+        assert_eq!(generator.energy, BIO_CAPACITY);
+        assert_eq!(generator.biofuel, BIO_TANK_CAPACITY);
+        let negative = BioGenerator::from_saved(-5, -5);
+        assert_eq!(negative.energy, 0);
+        assert_eq!(negative.biofuel, 0);
+    }
+
+    #[test]
+    fn emitting_moves_only_what_the_acceptor_took() {
+        let mut generator = BioGenerator::from_saved(1_000, 0);
+        assert_eq!(BIO_MAX_OUTPUT, 700, "2 x bioGeneration");
+        assert_eq!(
+            generator.output_offer(i32::MAX, BIO_MAX_OUTPUT),
+            700,
+            "the output rate caps the offer"
+        );
+        assert_eq!(
+            generator.output_offer(100, BIO_MAX_OUTPUT),
+            100,
+            "the acceptor's room caps it too"
+        );
+        assert_eq!(generator.emit(700), 700);
+        assert_eq!(generator.energy, 300);
+        assert_eq!(generator.emit(10_000), 300, "never past the buffer");
+        assert_eq!(generator.energy, 0);
+    }
+
+    #[test]
+    fn the_comparator_reads_the_tank_on_the_vanilla_scale() {
+        // Mth.lerpDiscrete(fraction, 0, 15) = floor(fraction x 15).
+        assert_eq!(bio_comparator_strength(0), 0, "an empty tank is 0");
+        assert_eq!(bio_comparator_strength(BIO_TANK_CAPACITY), 15);
+        assert_eq!(bio_comparator_strength(BIO_TANK_CAPACITY / 2), 7);
+        assert_eq!(bio_comparator_strength(1), 0, "a drop rounds down");
+        assert_eq!(
+            bio_comparator_strength(BIO_TANK_CAPACITY + 10),
+            15,
+            "clamped"
+        );
+    }
+
+    #[test]
+    fn the_fuel_table_is_the_parent_jars_data_map() {
+        // data/mekanism/data_maps/mekanism/chemical/chemical_attribute_fuel.json
+        // in the parent jar: ethene burn_time 40 energy 705, hydrogen 1 energy
+        // 200; the CODEC maps `energy` straight onto ChemicalFuel.energyPerTick
+        // (hydrogen's 200 is what ChemicalUtil.hydrogenEnergyPerTick returns).
+        assert_eq!(
+            GasFuel::from_id("mekanism:hydrogen"),
+            Some(GasFuel::Hydrogen)
+        );
+        assert_eq!(GasFuel::from_id("mekanism:ethene"), Some(GasFuel::Ethene));
+        assert_eq!(
+            GasFuel::from_id("mekanism:oxygen"),
+            None,
+            "oxygen carries no ChemicalFuel"
+        );
+        let hydrogen = GasFuel::Hydrogen.fuel();
+        assert_eq!((hydrogen.burn_ticks, hydrogen.energy_per_tick), (1, 200));
+        assert_eq!(hydrogen.energy_density(), 200);
+        let ethene = GasFuel::Ethene.fuel();
+        assert_eq!(
+            (ethene.burn_ticks, ethene.energy_per_tick),
+            (40, 705),
+            "the data map's energy is the per-tick rate"
+        );
+        assert_eq!(ethene.energy_density(), 28_200);
+    }
+
+    #[test]
+    fn the_gas_buffer_and_tank_are_the_jars_sizes() {
+        // GeneratorsBlockTypes GAS_BURNING_GENERATOR:
+        // 1_000 x ChemicalUtil.hydrogenEnergyDensity(); gbgTankCapacity 18,000.
+        assert_eq!(GAS_CAPACITY, 200_000);
+        assert_eq!(GAS_TANK_CAPACITY, 18_000);
+        assert_eq!(GAS_BASE_OUTPUT, 400, "2 x hydrogen's 200 FE/t");
+    }
+
+    #[test]
+    fn a_full_tank_burns_the_get_to_use_cap() {
+        let mut generator = GasGenerator::new();
+        generator.set_tank(GAS_TANK_CAPACITY, GasFuel::Ethene);
+        let tick = generator.tick();
+        // ceil(256 x 18000 / 18000) = 256; the tank holds 720,000 burn ticks,
+        // and the buffer room is not the limit yet.
+        assert_eq!(tick.produced, 705 * 256);
+        assert!(tick.used > 0);
+        assert!(tick.active);
+        assert_eq!(generator.burn.ticks, (18_000 * 40 - 256) % 40);
+    }
+
+    #[test]
+    fn get_to_use_never_takes_more_than_the_tank_or_the_buffer_space() {
+        // The tank bound: ceil(256 x 18 / 18000) = 1 burn tick a tick.
+        let mut small = GasGenerator::new();
+        small.set_tank(18, GasFuel::Hydrogen);
+        assert_eq!(small.tick().produced, 200);
+        // The buffer bound: needed 250 over rate 200 truncates to 1.
+        let mut nearly_full = GasGenerator::from_saved(
+            GAS_CAPACITY - 250,
+            GAS_TANK_CAPACITY,
+            Some(GasFuel::Hydrogen),
+            Burn {
+                ticks: 0,
+                max_ticks: 1,
+                rate: 200,
+            },
+        );
+        assert_eq!(nearly_full.tick().produced, 200);
+        assert_eq!(nearly_full.energy, GAS_CAPACITY - 50);
+    }
+
+    #[test]
+    fn a_full_buffer_stops_the_gas_and_keeps_it() {
+        let mut generator = GasGenerator::from_saved(
+            GAS_CAPACITY,
+            1_000,
+            Some(GasFuel::Ethene),
+            Burn {
+                ticks: 5,
+                max_ticks: 40,
+                rate: 705,
+            },
+        );
+        for _ in 0..100 {
+            let tick = generator.tick();
+            assert_eq!(tick.produced, 0);
+            assert!(!tick.active);
+        }
+        assert_eq!(generator.gas, 1_000, "a full buffer burns no gas");
+        assert_eq!(generator.energy, GAS_CAPACITY);
+    }
+
+    #[test]
+    fn burning_leaves_the_remainder_as_burn_ticks() {
+        let mut generator = GasGenerator::new();
+        generator.set_tank(1, GasFuel::Ethene);
+        assert_eq!(generator.tick().produced, 705);
+        assert_eq!(
+            generator.gas, 0,
+            "one tick spent the only burn tick the cap allows"
+        );
+        assert_eq!(
+            generator.burn.ticks, 39,
+            "the mB's other 39 ticks carry over"
+        );
+        // The tank is empty, so nothing burns until it is refilled (upstream
+        // requires a non-empty tank); the remainder is kept.
+        assert_eq!(generator.tick().produced, 0);
+        assert_eq!(generator.burn.ticks, 39);
+    }
+
+    #[test]
+    fn hydrogen_burns_out_to_its_exact_energy_density() {
+        let mut generator = GasGenerator::new();
+        generator.set_tank(100, GasFuel::Hydrogen);
+        let mut produced = 0;
+        for _ in 0..500 {
+            produced += generator.tick().produced;
+            if generator.gas == 0 {
+                break;
+            }
+        }
+        assert_eq!(generator.gas, 0);
+        assert_eq!(produced, 100 * 200, "100 mB x hydrogen's 200 FE density");
+        assert_eq!(generator.energy, 20_000);
+    }
+
+    #[test]
+    fn the_comparator_reads_the_gas_tank_on_the_vanilla_scale() {
+        assert_eq!(gas_comparator_strength(0), 0, "an empty tank is 0");
+        assert_eq!(gas_comparator_strength(GAS_TANK_CAPACITY), 15);
+        assert_eq!(gas_comparator_strength(GAS_TANK_CAPACITY / 2), 7);
+        assert_eq!(gas_comparator_strength(1), 0, "a drop rounds down");
+        assert_eq!(
+            gas_comparator_strength(GAS_TANK_CAPACITY + 10),
+            15,
+            "clamped"
+        );
+    }
+}
+
+// ---- Fission Reactor (the multiblock) ----
+
+/// The smallest reactor edge: `CuboidStructureValidator`'s default min bounds
+/// (3x3x3); the interior must still hold a fuel column plus its control rod.
+pub const FISSION_MIN_SIZE: i32 = 3;
+
+/// The largest reactor edge: `CuboidStructureValidator`'s default max bounds.
+pub const FISSION_MAX_SIZE: i32 = 18;
+
+/// Heat made by one whole mB of fissile fuel
+/// (`GeneratorsConfig.energyPerFissionFuel` default `1_000_000`).
+pub const FISSION_ENERGY_PER_FUEL: f64 = 1_000_000.0;
+
+/// Heat capacity one casing block adds
+/// (`GeneratorsConfig.fissionCasingHeatCapacity` default `1_000`).
+pub const FISSION_CASING_HEAT_CAPACITY: f64 = 1_000.0;
+
+/// Average fuel surface area per assembly at which boil efficiency reaches 1
+/// (`GeneratorsConfig.fissionSurfaceAreaTarget` default `4`).
+pub const FISSION_SURFACE_AREA_TARGET: f64 = 4.0;
+
+/// `GeneratorsConfig.defaultBurnRate` default `0.1` mB/t.
+pub const FISSION_DEFAULT_BURN_RATE: f64 = 0.1;
+
+/// The extra burn rate one fuel assembly allows
+/// (`GeneratorsConfig.burnPerAssembly` default `1`).
+pub const FISSION_BURN_PER_ASSEMBLY: f64 = 1.0;
+
+/// Fuel (and waste) capacity one assembly contributes
+/// (`GeneratorsConfig.maxFuelPerAssembly` default `8 * 1_000` mB).
+pub const FISSION_MAX_FUEL_PER_ASSEMBLY: i32 = 8_000;
+
+/// Cooled coolant capacity one block of reactor volume contributes
+/// (`GeneratorsConfig.fissionCooledCoolantPerTank` default `100 * 1_000` mB).
+pub const FISSION_COOLED_COOLANT_PER_TANK: i32 = 100_000;
+
+/// Heated coolant (steam) capacity one block of volume contributes
+/// (`GeneratorsConfig.fissionHeatedCoolantPerTank` default `1_000 * 1_000`).
+pub const FISSION_HEATED_COOLANT_PER_TANK: i64 = 1_000_000;
+
+/// The declared tank fluid the heated coolant is emitted as. Upstream steam is
+/// the parent's chemical `mekanism:steam`; the pin has no chemical capability,
+/// so the port declares a tank-only fluid in its own namespace.
+pub const FISSION_STEAM: &str = "mekanismgenerators:steam";
+
+/// The declared tank fluid the nuclear waste is emitted as (upstream
+/// `mekanism:nuclear_waste`, a chemical).
+pub const FISSION_NUCLEAR_WASTE: &str = "mekanismgenerators:nuclear_waste";
+
+/// The boiling point `HeatUtils.BASE_BOIL_TEMP`: 100 °C above absolute zero.
+pub const FISSION_BASE_BOIL_TEMP: f64 = 373.15;
+
+/// Water's conductivity in the coolant step (`waterConductivity`).
+pub const FISSION_WATER_CONDUCTIVITY: f64 = 0.5;
+
+/// `HeatUtils.getSteamEnergyEfficiency()` (0.2).
+pub const FISSION_STEAM_ENERGY_EFFICIENCY: f64 = 0.2;
+
+/// `HeatUtils.getWaterThermalEnthalpy()`: `maxEnergyPerSteam`, default 10.
+pub const FISSION_WATER_THERMAL_ENTHALPY: f64 = 10.0;
+
+/// The environmental loss coefficients: `HeatAPI.AIR_INVERSE_COEFFICIENT`
+/// plus the fission `10_000` insulation and `10` conduction.
+pub const FISSION_AIR_INVERSE_COEFFICIENT: f64 = 10_000.0;
+pub const FISSION_INVERSE_INSULATION: f64 = 10_000.0;
+pub const FISSION_INVERSE_CONDUCTION: f64 = 10.0;
+
+/// Damage starts at 1,200 K and stops growing at 1,800 K
+/// (`FissionReactorMultiblockData.MIN/MAX_DAMAGE_TEMPERATURE`).
+pub const FISSION_MIN_DAMAGE_TEMPERATURE: f64 = 1_200.0;
+pub const FISSION_MAX_DAMAGE_TEMPERATURE: f64 = 1_800.0;
+
+/// The damage level at which the reactor is at 100 %
+/// (`FissionReactorMultiblockData.MAX_DAMAGE`).
+pub const FISSION_MAX_DAMAGE: f64 = 100.0;
+
+/// One cell of a candidate reactor box, as the validator sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FissionCell {
+    /// Nothing (the interior).
+    Air,
+    /// `mekanismgenerators:fission_reactor_casing`.
+    Casing,
+    /// `mekanismgenerators:fission_reactor_port`.
+    Port,
+    /// `mekanismgenerators:fission_fuel_assembly`.
+    FuelAssembly,
+    /// `mekanismgenerators:control_rod_assembly`.
+    ControlRod,
+    /// Anything else in the level.
+    Foreign,
+}
+
+impl FissionCell {
+    /// Whether it may be part of the reactor's shell: a casing or a port
+    /// (`getCasingType` FRAME/VALVE; the logic adapter is not carried).
+    fn is_shell(self) -> bool {
+        matches!(self, Self::Casing | Self::Port)
+    }
+
+    /// Whether it may be a frame (edge) block: the validator requires edges to
+    /// be casing (`StructureRequirement.FRAME`).
+    fn is_frame(self) -> bool {
+        self == Self::Casing
+    }
+
+    /// Whether it may stand inside: air or one of the two assembly blocks
+    /// (`validateInner`).
+    fn is_inner_ok(self) -> bool {
+        matches!(self, Self::Air | Self::FuelAssembly | Self::ControlRod)
+    }
+}
+
+/// Whether `pos` lies on the boundary of the box `min..=max` (the shell).
+#[must_use]
+pub fn fission_is_boundary(min: [i32; 3], max: [i32; 3], pos: [i32; 3]) -> bool {
+    (0..3).any(|axis| pos[axis] == min[axis] || pos[axis] == max[axis])
+}
+
+/// Whether `pos` lies on an edge of the box (two or more boundary axes), the
+/// frame the validator requires to be casing.
+#[must_use]
+pub fn fission_is_edge(min: [i32; 3], max: [i32; 3], pos: [i32; 3]) -> bool {
+    (0..3)
+        .filter(|&axis| pos[axis] == min[axis] || pos[axis] == max[axis])
+        .count()
+        >= 2
+}
+
+/// Why a candidate reactor did not form, mirroring the jar's fission lang keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FissionFormationError {
+    /// The connected shell is smaller than 3x3x3.
+    TooSmall { size: [i32; 3] },
+    /// The connected shell is larger than 18x18x18.
+    TooLarge,
+    /// A boundary position is not a shell block (casing/port), or an edge is
+    /// not casing.
+    NotAShell([i32; 3]),
+    /// An interior position is neither air nor an assembly.
+    InvalidInner([i32; 3]),
+    /// No fuel assembly or control rod at all.
+    NoAssemblies,
+    /// A fuel column without its control rod.
+    MissingControlRod { x: i32, z: i32 },
+    /// A control rod with no fuel under it.
+    MissingFuelAssembly { x: i32, z: i32 },
+    /// More than one control rod in one column.
+    ExtraControlRod([i32; 3]),
+    /// A gap in a fuel column.
+    MalformedFuelAssembly([i32; 3]),
+    /// The control rod is not directly above the fuel column.
+    BadControlRod([i32; 3]),
+}
+
+impl FissionFormationError {
+    /// The line the controller's readout prints, in the jar's wording.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match *self {
+            Self::TooSmall { size } => format!(
+                "Couldn't form, the structure is smaller than 3x3x3: {}x{}x{}.",
+                size[0], size[1], size[2]
+            ),
+            Self::TooLarge => "Couldn't form, the structure is larger than 18x18x18.".to_owned(),
+            Self::NotAShell([x, y, z]) => {
+                format!("Couldn't form, invalid frame or wall block at {x},{y},{z}.")
+            }
+            Self::InvalidInner([x, y, z]) => {
+                format!("Couldn't form, invalid inner block at {x},{y},{z}.")
+            }
+            Self::NoAssemblies => "Couldn't form, no fuel assembly structures present.".to_owned(),
+            Self::MissingControlRod { x, z } => {
+                format!("Couldn't form, missing control rod for fuel assembly at ({x}, {z}).")
+            }
+            Self::MissingFuelAssembly { x, z } => {
+                format!("Couldn't form, missing fuel assembly for control rod at ({x}, {z}).")
+            }
+            Self::ExtraControlRod([x, y, z]) => {
+                format!("Couldn't form, found extra Control Rod Assembly at {x},{y},{z}.")
+            }
+            Self::MalformedFuelAssembly([x, y, z]) => {
+                format!("Couldn't form, invalid Fission Fuel Assembly placement at {x},{y},{z}.")
+            }
+            Self::BadControlRod([x, y, z]) => format!(
+                "Couldn't form, improper placement for Control Rod Assembly at {x},{y},{z}."
+            ),
+        }
+    }
+}
+
+/// A formed reactor's measured shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FissionShape {
+    /// The lowest corner of the cuboid.
+    pub min: [i32; 3],
+    /// The highest corner of the cuboid.
+    pub max: [i32; 3],
+    /// Fuel assembly blocks in the interior.
+    pub assemblies: i32,
+    /// Fuel surface area: 6 a block, 2 less per shared face.
+    pub surface_area: i32,
+}
+
+impl FissionShape {
+    /// The cuboid's size along each axis.
+    #[must_use]
+    pub fn size(&self) -> [i32; 3] {
+        [
+            self.max[0] - self.min[0] + 1,
+            self.max[1] - self.min[1] + 1,
+            self.max[2] - self.min[2] + 1,
+        ]
+    }
+
+    /// The multiblock's volume: every shell block (`locations.size()`), the
+    /// frame and the walls alike, not the interior.
+    #[must_use]
+    pub fn volume(&self) -> i32 {
+        let [x, y, z] = self.size();
+        x * y * z - (x - 2) * (y - 2) * (z - 2)
+    }
+}
+
+/// The six axis directions, in vanilla's enumeration order.
+const FISSION_DIRECTIONS: [[i32; 3]; 6] = [
+    [-1, 0, 0],
+    [1, 0, 0],
+    [0, -1, 0],
+    [0, 1, 0],
+    [0, 0, -1],
+    [0, 0, 1],
+];
+
+/// Validate a candidate fission reactor around `origin` (the clicked casing).
+///
+/// The port's own formation protocol: the connected shell of casing/port
+/// blocks is flooded from `origin` (upstream's `Structure` frame flood), its
+/// bounding box must be 3..18 on every axis, every boundary position must be a
+/// shell block (edges casing), every interior position air or an assembly, and
+/// every assembly column must be contiguous fuel with exactly one control rod
+/// directly on top (`FissionReactorValidator.postcheck`).
+///
+/// # Errors
+///
+/// Every rule above has its own [`FissionFormationError`].
+pub fn fission_validate<F>(origin: [i32; 3], at: F) -> Result<FissionShape, FissionFormationError>
+where
+    F: Fn([i32; 3]) -> FissionCell,
+{
+    let mut seen: std::collections::HashSet<[i32; 3]> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<[i32; 3]> = std::collections::VecDeque::new();
+    if !at(origin).is_shell() {
+        return Err(FissionFormationError::NotAShell(origin));
+    }
+    seen.insert(origin);
+    queue.push_back(origin);
+    let mut min = origin;
+    let mut max = origin;
+    while let Some(pos) = queue.pop_front() {
+        for [dx, dy, dz] in FISSION_DIRECTIONS {
+            let next = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+            if seen.contains(&next) || !at(next).is_shell() {
+                continue;
+            }
+            let mut next_min = min;
+            let mut next_max = max;
+            for axis in 0..3 {
+                next_min[axis] = min[axis].min(next[axis]);
+                next_max[axis] = max[axis].max(next[axis]);
+                if next_max[axis] - next_min[axis] + 1 > FISSION_MAX_SIZE {
+                    return Err(FissionFormationError::TooLarge);
+                }
+            }
+            seen.insert(next);
+            queue.push_back(next);
+            min = next_min;
+            max = next_max;
+        }
+        if seen.len() > (FISSION_MAX_SIZE * FISSION_MAX_SIZE * FISSION_MAX_SIZE) as usize {
+            return Err(FissionFormationError::TooLarge);
+        }
+    }
+    let size = [
+        max[0] - min[0] + 1,
+        max[1] - min[1] + 1,
+        max[2] - min[2] + 1,
+    ];
+    if size.iter().any(|&side| side < FISSION_MIN_SIZE) {
+        return Err(FissionFormationError::TooSmall { size });
+    }
+    for x in min[0]..=max[0] {
+        for y in min[1]..=max[1] {
+            for z in min[2]..=max[2] {
+                let pos = [x, y, z];
+                if fission_is_boundary(min, max, pos) {
+                    let cell = at(pos);
+                    let ok = if fission_is_edge(min, max, pos) {
+                        cell.is_frame()
+                    } else {
+                        cell.is_shell()
+                    };
+                    if !ok {
+                        return Err(FissionFormationError::NotAShell(pos));
+                    }
+                } else if !at(pos).is_inner_ok() {
+                    return Err(FissionFormationError::InvalidInner(pos));
+                }
+            }
+        }
+    }
+    // The assembly postcheck: group the interior fuel/control blocks by column.
+    let mut columns: std::collections::BTreeMap<(i32, i32), (Vec<i32>, Vec<i32>)> =
+        std::collections::BTreeMap::new();
+    for x in min[0]..=max[0] {
+        for y in min[1]..=max[1] {
+            for z in min[2]..=max[2] {
+                let pos = [x, y, z];
+                if fission_is_boundary(min, max, pos) {
+                    continue;
+                }
+                match at(pos) {
+                    FissionCell::FuelAssembly => columns.entry((x, z)).or_default().0.push(y),
+                    FissionCell::ControlRod => columns.entry((x, z)).or_default().1.push(y),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if columns.is_empty() {
+        return Err(FissionFormationError::NoAssemblies);
+    }
+    let mut assemblies = 0_i32;
+    for (&(x, z), (fuel, control)) in &columns {
+        if control.is_empty() {
+            return Err(FissionFormationError::MissingControlRod { x, z });
+        }
+        if control.len() > 1 {
+            return Err(FissionFormationError::ExtraControlRod([x, control[1], z]));
+        }
+        if fuel.is_empty() {
+            return Err(FissionFormationError::MissingFuelAssembly { x, z });
+        }
+        let mut previous = -1;
+        for &y in fuel {
+            if previous != -1 && y != previous + 1 {
+                return Err(FissionFormationError::MalformedFuelAssembly([x, y, z]));
+            }
+            previous = y;
+        }
+        if control[0] != previous + 1 {
+            return Err(FissionFormationError::BadControlRod([x, control[0], z]));
+        }
+        assemblies += i32::try_from(fuel.len()).unwrap_or(i32::MAX);
+    }
+    let mut surface_area = 0_i32;
+    for x in min[0]..=max[0] {
+        for y in min[1]..=max[1] {
+            for z in min[2]..=max[2] {
+                let pos = [x, y, z];
+                if fission_is_boundary(min, max, pos) || at(pos) != FissionCell::FuelAssembly {
+                    continue;
+                }
+                surface_area += 6;
+                // Each shared face once: only the positive neighbours.
+                for [dx, dy, dz] in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+                    if at([x + dx, y + dy, z + dz]) == FissionCell::FuelAssembly {
+                        surface_area -= 2;
+                    }
+                }
+            }
+        }
+    }
+    Ok(FissionShape {
+        min,
+        max,
+        assemblies,
+        surface_area,
+    })
+}
+
+/// What one reactor tick measured, for the readout.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FissionTick {
+    /// Fissile fuel burned this tick (mB), upstream's `lastBurnRate`.
+    pub burn_rate: f64,
+    /// Coolant boiled this tick (mB), upstream's `lastBoilRate`.
+    pub boil_rate: f64,
+}
+
+/// A formed fission reactor's saved state (the controller's multiblock data).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FissionReactor {
+    /// Whether a formation scan last succeeded.
+    pub formed: bool,
+    /// The formed cuboid's corners.
+    pub min: [i32; 3],
+    pub max: [i32; 3],
+    /// Fuel assembly count and surface area from the scan.
+    pub assemblies: i32,
+    pub surface_area: i32,
+    /// Fissile fuel (mB), upstream's fuel tank.
+    pub fuel: i32,
+    /// Nuclear waste (mB), the waste tank.
+    pub waste: i64,
+    /// Steam (mB), the heated coolant tank.
+    pub steam: i64,
+    /// Water (mB), the cooled coolant tank.
+    pub coolant: i64,
+    /// Absolute heat (J), upstream's heat capacitor heat.
+    pub heat: f64,
+    /// Configured burn rate limit (mB/t).
+    pub rate_limit: f64,
+    /// The fractional fuel left after a burn.
+    pub burn_remaining: f64,
+    /// The fractional waste left after a burn.
+    pub partial_waste: f64,
+    /// Whether the reactor is switched on.
+    pub active: bool,
+    /// Damage (0..100+).
+    pub damage: f64,
+    /// The last tick's burn rate, boil rate and environment loss.
+    pub burn_rate: f64,
+    pub boil_rate: f64,
+    pub environment_loss: f64,
+}
+
+impl Default for FissionReactor {
+    fn default() -> Self {
+        Self {
+            formed: false,
+            min: [0; 3],
+            max: [0; 3],
+            assemblies: 0,
+            surface_area: 0,
+            fuel: 0,
+            waste: 0,
+            steam: 0,
+            coolant: 0,
+            heat: 0.0,
+            rate_limit: FISSION_DEFAULT_BURN_RATE,
+            burn_remaining: 0.0,
+            partial_waste: 0.0,
+            active: false,
+            damage: 0.0,
+            burn_rate: 0.0,
+            boil_rate: 0.0,
+            environment_loss: 0.0,
+        }
+    }
+}
+
+impl FissionReactor {
+    /// An unformed reactor, at the default burn rate.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adopt a formed shape: the volume sets the heat capacity, the coolant
+    /// and steam tank sizes, and the capacitor starts at `ambient`.
+    pub fn form(&mut self, shape: FissionShape, ambient: f64) {
+        self.formed = true;
+        self.min = shape.min;
+        self.max = shape.max;
+        self.assemblies = shape.assemblies;
+        self.surface_area = shape.surface_area;
+        self.heat = ambient.max(0.0) * self.heat_capacity();
+        self.rate_limit = self.rate_limit.clamp(0.0, self.max_burn_rate());
+        self.coolant = self.coolant.min(self.coolant_capacity());
+        self.steam = self.steam.min(self.steam_capacity());
+        self.fuel = self.fuel.min(self.fuel_capacity());
+        self.waste = self.waste.min(self.waste_capacity());
+    }
+
+    /// Lose the structure: no more burning or boiling until it forms again.
+    pub fn unform(&mut self) {
+        self.formed = false;
+        self.burn_rate = 0.0;
+        self.boil_rate = 0.0;
+    }
+
+    /// The formed size along each axis, or zero when unformed.
+    #[must_use]
+    pub fn size(&self) -> [i32; 3] {
+        if !self.formed {
+            return [0; 3];
+        }
+        [
+            self.max[0] - self.min[0] + 1,
+            self.max[1] - self.min[1] + 1,
+            self.max[2] - self.min[2] + 1,
+        ]
+    }
+
+    /// The shell block count, `locations.size()`.
+    #[must_use]
+    pub fn volume(&self) -> i32 {
+        if !self.formed {
+            return 0;
+        }
+        let [x, y, z] = self.size();
+        x * y * z - (x - 2) * (y - 2) * (z - 2)
+    }
+
+    /// The heat capacitor's capacity: 1,000 J/K a casing block
+    /// (`fissionCasingHeatCapacity * locations.size()`).
+    #[must_use]
+    pub fn heat_capacity(&self) -> f64 {
+        FISSION_CASING_HEAT_CAPACITY * f64::from(self.volume())
+    }
+
+    /// The core temperature (K): heat over capacity, ambient when unformed.
+    #[must_use]
+    pub fn temperature(&self) -> f64 {
+        let capacity = self.heat_capacity();
+        if capacity <= 0.0 {
+            AMBIENT_TEMPERATURE
+        } else {
+            self.heat / capacity
+        }
+    }
+
+    /// The fuel (and waste) tank capacity: 8,000 mB an assembly.
+    #[must_use]
+    pub fn fuel_capacity(&self) -> i32 {
+        self.assemblies
+            .saturating_mul(FISSION_MAX_FUEL_PER_ASSEMBLY)
+    }
+
+    /// The waste tank's capacity, the fuel tank's (`fuelCapacitySupplier`).
+    #[must_use]
+    pub fn waste_capacity(&self) -> i64 {
+        i64::from(self.fuel_capacity())
+    }
+
+    /// The water tank's capacity: 100,000 mB a shell block.
+    #[must_use]
+    pub fn coolant_capacity(&self) -> i64 {
+        i64::from(self.volume()) * i64::from(FISSION_COOLED_COOLANT_PER_TANK)
+    }
+
+    /// The steam tank's capacity: 1,000,000 mB a shell block.
+    #[must_use]
+    pub fn steam_capacity(&self) -> i64 {
+        i64::from(self.volume()) * FISSION_HEATED_COOLANT_PER_TANK
+    }
+
+    /// `getBoilEfficiency`: average surface area an assembly against the
+    /// target, capped at 1.
+    #[must_use]
+    pub fn boil_efficiency(&self) -> f64 {
+        if self.assemblies == 0 {
+            return 0.0;
+        }
+        let average = f64::from(self.surface_area) / f64::from(self.assemblies);
+        (average / FISSION_SURFACE_AREA_TARGET).min(1.0)
+    }
+
+    /// `getMaxBurnRate`: one mB/t an assembly.
+    #[must_use]
+    pub fn max_burn_rate(&self) -> f64 {
+        f64::from(self.assemblies) * FISSION_BURN_PER_ASSEMBLY
+    }
+
+    /// `setRateLimit`: clamp into the assemblies' range.
+    pub fn set_rate(&mut self, rate: f64) {
+        if rate.is_finite() {
+            self.rate_limit = rate.clamp(0.0, self.max_burn_rate());
+        }
+    }
+
+    /// Fill the fuel tank, clamped to its capacity.
+    pub fn set_fuel(&mut self, mb: i32) {
+        self.fuel = mb.clamp(0, self.fuel_capacity());
+    }
+
+    /// Add water coolant, clamped to the tank. Answers what fitted.
+    pub fn add_coolant(&mut self, mb: i64) -> i64 {
+        let added = mb
+            .max(0)
+            .min((self.coolant_capacity() - self.coolant).max(0));
+        self.coolant += added;
+        added
+    }
+
+    /// `ChemicalUtil.emit` for the heated coolant tank: up to `space` leaves
+    /// into one output target. Answers the amount emitted.
+    pub fn emit_steam(&mut self, space: i64) -> i64 {
+        let emitted = space.max(0).min(self.steam);
+        self.steam -= emitted;
+        emitted
+    }
+
+    /// `ChemicalUtil.emit` for the waste tank. Answers the amount emitted.
+    pub fn emit_waste(&mut self, space: i64) -> i64 {
+        let emitted = space.max(0).min(self.waste);
+        self.waste -= emitted;
+        emitted
+    }
+
+    /// One server tick: burn, boil, lose heat to the environment, take damage.
+    pub fn tick(&mut self, ambient: f64) -> FissionTick {
+        if !self.formed {
+            self.burn_rate = 0.0;
+            self.boil_rate = 0.0;
+            return FissionTick::default();
+        }
+        if self.active {
+            self.burn_fuel();
+        } else {
+            self.burn_rate = 0.0;
+        }
+        self.handle_coolant();
+        self.simulate_environment(ambient);
+        self.handle_damage();
+        FissionTick {
+            burn_rate: self.burn_rate,
+            boil_rate: self.boil_rate,
+        }
+    }
+
+    /// `burnFuel`: the fuel tank and its fractional remainder feed the heat.
+    fn burn_fuel(&mut self) {
+        let stored = f64::from(self.fuel) + self.burn_remaining;
+        let to_burn = self
+            .rate_limit
+            .min(stored)
+            .min(f64::from(self.assemblies) * FISSION_BURN_PER_ASSEMBLY)
+            .max(0.0);
+        let left = stored - to_burn;
+        self.fuel = if left >= f64::from(i32::MAX) {
+            i32::MAX
+        } else {
+            left as i32
+        };
+        self.burn_remaining = left % 1.0;
+        self.heat += to_burn * FISSION_ENERGY_PER_FUEL;
+        self.partial_waste += to_burn;
+        let whole = self.partial_waste.floor();
+        if whole > 0.0 {
+            self.partial_waste -= whole;
+            let room = (self.waste_capacity() - self.waste).max(0);
+            self.waste += (whole as i64).min(room);
+        }
+        self.burn_rate = to_burn;
+    }
+
+    /// `handleCoolant`: the heat above boiling, through water's conductivity,
+    /// becomes steam and leaves the capacitor.
+    fn handle_coolant(&mut self) {
+        let excess =
+            self.boil_efficiency() * (self.heat - FISSION_BASE_BOIL_TEMP * self.heat_capacity());
+        if self.coolant <= 0 || excess <= 0.0 {
+            self.boil_rate = 0.0;
+            return;
+        }
+        let case_heat = excess * FISSION_WATER_CONDUCTIVITY;
+        let heated = FISSION_STEAM_ENERGY_EFFICIENCY * case_heat / FISSION_WATER_THERMAL_ENTHALPY;
+        let boil = if heated.is_finite() {
+            heated.max(0.0).min(self.coolant as f64) as i64
+        } else {
+            0
+        };
+        if boil > 0 {
+            self.coolant -= boil;
+            self.steam = (self.steam + boil).min(self.steam_capacity());
+            self.heat -=
+                boil as f64 * FISSION_WATER_THERMAL_ENTHALPY / FISSION_STEAM_ENERGY_EFFICIENCY;
+            self.boil_rate = boil as f64;
+        } else {
+            self.boil_rate = 0.0;
+        }
+    }
+
+    /// `simulateEnvironment`: heat leaks through the reactor's insulation.
+    fn simulate_environment(&mut self, ambient: f64) {
+        let capacity = self.heat_capacity();
+        if capacity <= 0.0 {
+            self.environment_loss = 0.0;
+            return;
+        }
+        let inverse = FISSION_AIR_INVERSE_COEFFICIENT
+            + (FISSION_INVERSE_INSULATION + FISSION_INVERSE_CONDUCTION);
+        let transfer = (self.temperature() - ambient) / inverse;
+        self.heat -= transfer * capacity;
+        self.environment_loss = transfer.max(0.0);
+    }
+
+    /// `handleDamage`: the reactor accumulates damage above 1,200 K and
+    /// repairs below it. A meltdown is not ported (no explosion surface).
+    fn handle_damage(&mut self) {
+        let temperature = self.temperature();
+        if temperature > FISSION_MIN_DAMAGE_TEMPERATURE {
+            self.damage += temperature.min(FISSION_MAX_DAMAGE_TEMPERATURE)
+                / (FISSION_MIN_DAMAGE_TEMPERATURE * 10.0);
+        } else {
+            self.damage = (self.damage
+                - (FISSION_MIN_DAMAGE_TEMPERATURE - temperature)
+                    / (FISSION_MIN_DAMAGE_TEMPERATURE * 100.0))
+                .max(0.0);
+        }
+    }
+
+    /// The damage as a percentage of the maximum, `getDamagePercent`.
+    #[must_use]
+    pub fn damage_percent(&self) -> i64 {
+        ((self.damage / FISSION_MAX_DAMAGE) * 100.0).round() as i64
+    }
+}
+
+/// The fission port's mode (`AttributeStateFissionPortMode.FissionPortMode`):
+/// which tank the port handles and which of the reactor's output tanks it
+/// drains into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FissionPortMode {
+    /// The coolant input: the reactor drains the port's water tank.
+    #[default]
+    Input,
+    /// Emits the reactor's waste tank.
+    OutputWaste,
+    /// Emits the reactor's heated coolant (steam) tank.
+    OutputCoolant,
+}
+
+impl FissionPortMode {
+    /// The three modes in the jar's declaration order.
+    pub const ALL: [Self; 3] = [Self::Input, Self::OutputWaste, Self::OutputCoolant];
+
+    /// The block state's value (`getSerializedName`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::OutputWaste => "output_waste",
+            Self::OutputCoolant => "output_coolant",
+        }
+    }
+
+    /// The mode a block state value names; anything unknown is the default,
+    /// [`Input`](Self::Input) (`getDefaultState`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "output_waste" => Self::OutputWaste,
+            "output_coolant" => Self::OutputCoolant,
+            _ => Self::Input,
+        }
+    }
+
+    /// `getNext()`: the mode after this one, wrapping in declaration order.
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Input => Self::OutputWaste,
+            Self::OutputWaste => Self::OutputCoolant,
+            Self::OutputCoolant => Self::Input,
+        }
+    }
+
+    /// The jar's display text for the mode (`port_mode_input` and friends).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Input => "input only",
+            Self::OutputWaste => "output waste",
+            Self::OutputCoolant => "output coolant",
+        }
+    }
+
+    /// The fluid this mode emits, [`None`] for the input.
+    #[must_use]
+    pub fn output_fluid(self) -> Option<&'static str> {
+        match self {
+            Self::Input => None,
+            Self::OutputWaste => Some(FISSION_NUCLEAR_WASTE),
+            Self::OutputCoolant => Some(FISSION_STEAM),
+        }
+    }
+}
+
+/// The fission port's output tank (tank 1): what the controller emitted,
+/// waiting for the port's push or a neighbour's drain.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FissionPort {
+    /// The tank's fluid id, [`None`] when empty.
+    pub fluid: Option<String>,
+    /// The amount, in mB.
+    pub amount: i64,
+}
+
+impl FissionPort {
+    /// The output tank's capacity, the per-block heated coolant capacity.
+    pub const CAPACITY: i64 = FISSION_HEATED_COOLANT_PER_TANK;
+
+    /// An empty port tank.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Put `amount` of `fluid` in: refused while the tank holds another fluid,
+    /// clamped to the capacity. Answers what fitted.
+    pub fn insert(&mut self, fluid: &str, amount: i64) -> i64 {
+        if amount <= 0 || self.fluid.as_deref().is_some_and(|held| held != fluid) {
+            return 0;
+        }
+        let added = amount.min((Self::CAPACITY - self.amount).max(0));
+        if added > 0 {
+            self.fluid = Some(fluid.to_owned());
+            self.amount += added;
+        }
+        added
+    }
+
+    /// Take up to `amount` out: the fluid it held and how much left. The fluid
+    /// is forgotten when the tank empties.
+    pub fn take(&mut self, amount: i64) -> (Option<String>, i64) {
+        let taken = amount.max(0).min(self.amount);
+        self.amount -= taken;
+        if self.amount == 0 {
+            (self.fluid.take(), taken)
+        } else {
+            (self.fluid.clone(), taken)
+        }
+    }
+}
+
+#[cfg(test)]
+mod fission_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A cell map for the validator tests: every position in `min..=max` that
+    /// is not listed reads as air; the shell positions are casing unless a
+    /// test overrides them.
+    fn reactor(
+        min: [i32; 3],
+        max: [i32; 3],
+        cells: &[([i32; 3], FissionCell)],
+    ) -> impl Fn([i32; 3]) -> FissionCell {
+        let mut map: HashMap<[i32; 3], FissionCell> = HashMap::new();
+        for x in min[0]..=max[0] {
+            for y in min[1]..=max[1] {
+                for z in min[2]..=max[2] {
+                    let pos = [x, y, z];
+                    if fission_is_boundary(min, max, pos) {
+                        map.insert(pos, FissionCell::Casing);
+                    }
+                }
+            }
+        }
+        for (pos, cell) in cells {
+            map.insert(*pos, *cell);
+        }
+        move |pos| map.get(&pos).copied().unwrap_or(FissionCell::Air)
+    }
+
+    /// The minimal valid reactor: a 3x4x3 shell with one fuel column (fuel
+    /// at y=3, control rod at y=4) inside, from [2,2,2] to [4,5,4].
+    fn minimal() -> impl Fn([i32; 3]) -> FissionCell {
+        reactor(
+            [2, 2, 2],
+            [4, 5, 4],
+            &[
+                ([3, 3, 3], FissionCell::FuelAssembly),
+                ([3, 4, 3], FissionCell::ControlRod),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_valid_minimal_reactor_forms_with_its_shape_and_assembly() {
+        let shape = fission_validate([4, 4, 4], minimal()).expect("the minimal reactor forms");
+        assert_eq!(shape.min, [2, 2, 2]);
+        assert_eq!(shape.max, [4, 5, 4]);
+        assert_eq!(shape.size(), [3, 4, 3]);
+        assert_eq!(shape.assemblies, 1);
+        assert_eq!(shape.surface_area, 6, "one isolated fuel block");
+        assert_eq!(
+            shape.volume(),
+            3 * 4 * 3 - 2,
+            "every shell block, the frame and walls alike"
+        );
+    }
+
+    #[test]
+    fn a_hole_in_the_shell_fails() {
+        let cells = reactor(
+            [2, 2, 2],
+            [4, 5, 4],
+            &[
+                ([3, 3, 3], FissionCell::FuelAssembly),
+                ([3, 4, 3], FissionCell::ControlRod),
+                ([2, 3, 3], FissionCell::Air),
+            ],
+        );
+        assert_eq!(
+            fission_validate([4, 4, 4], cells),
+            Err(FissionFormationError::NotAShell([2, 3, 3]))
+        );
+    }
+
+    #[test]
+    fn a_foreign_block_in_the_shell_fails() {
+        let cells = reactor(
+            [2, 2, 2],
+            [4, 5, 4],
+            &[
+                ([3, 3, 3], FissionCell::FuelAssembly),
+                ([3, 4, 3], FissionCell::ControlRod),
+                ([2, 2, 2], FissionCell::Foreign),
+            ],
+        );
+        assert_eq!(
+            fission_validate([4, 4, 4], cells),
+            Err(FissionFormationError::NotAShell([2, 2, 2]))
+        );
+    }
+
+    #[test]
+    fn a_foreign_block_inside_fails() {
+        let cells = reactor(
+            [2, 2, 2],
+            [4, 5, 4],
+            &[
+                ([3, 3, 3], FissionCell::FuelAssembly),
+                ([3, 4, 3], FissionCell::ControlRod),
+                ([3, 2, 3], FissionCell::Foreign),
+            ],
+        );
+        // [3,2,3] is on the bottom wall, not inside: use a 3x5x3 shell so the
+        // interior is two cells tall and put the foreign block beside the fuel.
+        let cells2 = reactor(
+            [2, 2, 2],
+            [5, 5, 5],
+            &[
+                ([3, 3, 3], FissionCell::FuelAssembly),
+                ([3, 4, 3], FissionCell::ControlRod),
+                ([4, 3, 3], FissionCell::Foreign),
+            ],
+        );
+        let _ = cells;
+        assert_eq!(
+            fission_validate([2, 3, 4], cells2),
+            Err(FissionFormationError::InvalidInner([4, 3, 3]))
+        );
+    }
+
+    #[test]
+    fn a_missing_control_rod_fails() {
+        let cells = reactor(
+            [2, 2, 2],
+            [4, 5, 4],
+            &[([3, 3, 3], FissionCell::FuelAssembly)],
+        );
+        assert_eq!(
+            fission_validate([4, 4, 4], cells),
+            Err(FissionFormationError::MissingControlRod { x: 3, z: 3 })
+        );
+    }
+
+    #[test]
+    fn an_extra_control_rod_fails() {
+        let cells = reactor(
+            [2, 2, 2],
+            [4, 6, 4],
+            &[
+                ([3, 3, 3], FissionCell::FuelAssembly),
+                ([3, 4, 3], FissionCell::ControlRod),
+                ([3, 5, 3], FissionCell::ControlRod),
+            ],
+        );
+        assert_eq!(
+            fission_validate([4, 4, 4], cells),
+            Err(FissionFormationError::ExtraControlRod([3, 5, 3]))
+        );
+    }
+
+    #[test]
+    fn a_non_contiguous_fuel_column_fails() {
+        let cells = reactor(
+            [2, 2, 2],
+            [4, 7, 4],
+            &[
+                ([3, 3, 3], FissionCell::FuelAssembly),
+                ([3, 5, 3], FissionCell::FuelAssembly),
+                ([3, 6, 3], FissionCell::ControlRod),
+            ],
+        );
+        assert_eq!(
+            fission_validate([4, 4, 4], cells),
+            Err(FissionFormationError::MalformedFuelAssembly([3, 5, 3]))
+        );
+    }
+
+    #[test]
+    fn a_control_rod_not_on_top_fails() {
+        let cells = reactor(
+            [2, 2, 2],
+            [4, 7, 4],
+            &[
+                ([3, 3, 3], FissionCell::FuelAssembly),
+                ([3, 4, 3], FissionCell::FuelAssembly),
+                ([3, 6, 3], FissionCell::ControlRod),
+            ],
+        );
+        assert_eq!(
+            fission_validate([4, 4, 4], cells),
+            Err(FissionFormationError::BadControlRod([3, 6, 3]))
+        );
+    }
+
+    #[test]
+    fn a_shell_smaller_than_three_fails() {
+        let cells = reactor([2, 2, 2], [3, 3, 3], &[]);
+        assert_eq!(
+            fission_validate([2, 2, 2], cells),
+            Err(FissionFormationError::TooSmall { size: [2, 2, 2] })
+        );
+    }
+
+    #[test]
+    fn a_shell_larger_than_eighteen_fails() {
+        let cells = reactor([0, 0, 0], [18, 18, 18], &[]);
+        assert_eq!(
+            fission_validate([0, 0, 0], cells),
+            Err(FissionFormationError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn the_surface_area_subtracts_shared_faces() {
+        let cells = reactor(
+            [2, 2, 2],
+            [4, 6, 4],
+            &[
+                ([3, 3, 3], FissionCell::FuelAssembly),
+                ([3, 4, 3], FissionCell::FuelAssembly),
+                ([3, 5, 3], FissionCell::ControlRod),
+            ],
+        );
+        let shape = fission_validate([4, 4, 4], cells).expect("two stacked fuel blocks form");
+        assert_eq!(shape.assemblies, 2);
+        assert_eq!(
+            shape.surface_area,
+            12 - 2,
+            "two touching blocks share one face"
+        );
+    }
+
+    #[test]
+    fn a_port_is_a_valid_wall_but_not_a_valid_edge() {
+        let wall = reactor(
+            [2, 2, 2],
+            [4, 5, 4],
+            &[
+                ([3, 3, 3], FissionCell::FuelAssembly),
+                ([3, 4, 3], FissionCell::ControlRod),
+                ([2, 3, 3], FissionCell::Port),
+            ],
+        );
+        assert!(fission_validate([4, 4, 4], wall).is_ok());
+        let edge = reactor(
+            [2, 2, 2],
+            [4, 5, 4],
+            &[
+                ([3, 3, 3], FissionCell::FuelAssembly),
+                ([3, 4, 3], FissionCell::ControlRod),
+                ([2, 2, 3], FissionCell::Port),
+            ],
+        );
+        assert_eq!(
+            fission_validate([4, 4, 4], edge),
+            Err(FissionFormationError::NotAShell([2, 2, 3])),
+            "an edge block must be casing"
+        );
+    }
+
+    #[test]
+    fn the_boil_efficiency_is_the_surface_area_ratio() {
+        let mut reactor = FissionReactor::new();
+        reactor.form(
+            FissionShape {
+                min: [0, 0, 0],
+                max: [4, 5, 4],
+                assemblies: 1,
+                surface_area: 2,
+            },
+            AMBIENT_TEMPERATURE,
+        );
+        assert_eq!(reactor.boil_efficiency(), 0.5, "2 / 1 / target 4");
+        reactor.assemblies = 2;
+        reactor.surface_area = 16;
+        assert_eq!(reactor.boil_efficiency(), 1.0, "capped at 1");
+    }
+
+    #[test]
+    fn the_rate_limit_is_clamped_to_the_assemblies() {
+        let mut reactor = FissionReactor::new();
+        reactor.form(
+            FissionShape {
+                min: [0, 0, 0],
+                max: [4, 5, 4],
+                assemblies: 1,
+                surface_area: 6,
+            },
+            AMBIENT_TEMPERATURE,
+        );
+        reactor.set_rate(5.0);
+        assert_eq!(
+            reactor.rate_limit, 1.0,
+            "one assembly burns one mB/t at most"
+        );
+        reactor.set_rate(-1.0);
+        assert_eq!(reactor.rate_limit, 0.0);
+    }
+
+    #[test]
+    fn burning_fuel_raises_the_temperature() {
+        let mut reactor = FissionReactor::new();
+        reactor.form(
+            FissionShape {
+                min: [2, 2, 2],
+                max: [4, 5, 4],
+                assemblies: 1,
+                surface_area: 6,
+            },
+            AMBIENT_TEMPERATURE,
+        );
+        assert_eq!(reactor.temperature(), AMBIENT_TEMPERATURE);
+        reactor.active = true;
+        reactor.set_fuel(100);
+        reactor.set_rate(0.1);
+        let before = reactor.temperature();
+        for _ in 0..100 {
+            reactor.tick(AMBIENT_TEMPERATURE);
+        }
+        assert_eq!(reactor.burn_rate, 0.1);
+        let expected = 0.1 * FISSION_ENERGY_PER_FUEL * 100.0 / reactor.heat_capacity();
+        let rose = reactor.temperature() - before;
+        assert!(
+            (rose - expected).abs() < expected * 0.02,
+            "rose {rose} K, expected ~{expected} K"
+        );
+        assert_eq!(reactor.fuel, 90, "0.1 mB/t x 100 ticks");
+        assert!(reactor.temperature() > 500.0);
+    }
+
+    #[test]
+    fn an_unfuelled_reactor_stays_at_ambient() {
+        let mut reactor = FissionReactor::new();
+        reactor.form(
+            FissionShape {
+                min: [2, 2, 2],
+                max: [4, 5, 4],
+                assemblies: 1,
+                surface_area: 6,
+            },
+            AMBIENT_TEMPERATURE,
+        );
+        reactor.active = true;
+        reactor.set_rate(0.1);
+        for _ in 0..100 {
+            reactor.tick(AMBIENT_TEMPERATURE);
+        }
+        assert_eq!(reactor.burn_rate, 0.0);
+        assert!((reactor.temperature() - AMBIENT_TEMPERATURE).abs() < 0.001);
+    }
+
+    #[test]
+    fn water_coolant_boils_into_steam_and_lowers_the_temperature() {
+        let mut reactor = FissionReactor::new();
+        reactor.form(
+            FissionShape {
+                min: [2, 2, 2],
+                max: [4, 5, 4],
+                assemblies: 1,
+                surface_area: 6,
+            },
+            AMBIENT_TEMPERATURE,
+        );
+        reactor.active = true;
+        reactor.set_fuel(100);
+        reactor.set_rate(0.1);
+        for _ in 0..200 {
+            reactor.tick(AMBIENT_TEMPERATURE);
+        }
+        let hot = reactor.temperature();
+        reactor.add_coolant(100_000);
+        for _ in 0..20 {
+            reactor.tick(AMBIENT_TEMPERATURE);
+        }
+        assert!(reactor.steam > 0, "steam made: {}", reactor.steam);
+        assert!(reactor.coolant < 100_000, "water was consumed");
+        assert!(
+            reactor.temperature() < hot,
+            "cooling lowered {} K to {} K",
+            hot,
+            reactor.temperature()
+        );
+    }
+
+    #[test]
+    fn the_port_mode_cycles_in_the_jars_order() {
+        // AttributeStateFissionPortMode.FissionPortMode: INPUT, OUTPUT_WASTE,
+        // OUTPUT_COOLANT; getNext() wraps.
+        assert_eq!(FissionPortMode::ALL.len(), 3);
+        assert_eq!(FissionPortMode::default(), FissionPortMode::Input);
+        assert_eq!(FissionPortMode::Input.next(), FissionPortMode::OutputWaste);
+        assert_eq!(
+            FissionPortMode::OutputWaste.next(),
+            FissionPortMode::OutputCoolant
+        );
+        assert_eq!(
+            FissionPortMode::OutputCoolant.next(),
+            FissionPortMode::Input
+        );
+        for mode in FissionPortMode::ALL {
+            assert_eq!(FissionPortMode::from_name(mode.name()), mode);
+        }
+        // The block state's default, and any value it does not know.
+        assert_eq!(
+            FissionPortMode::from_name("nonsense"),
+            FissionPortMode::Input
+        );
+        assert_eq!(FissionPortMode::from_name(""), FissionPortMode::Input);
+    }
+
+    #[test]
+    fn the_port_mode_names_its_output_fluid() {
+        assert_eq!(FissionPortMode::Input.output_fluid(), None);
+        assert_eq!(
+            FissionPortMode::OutputWaste.output_fluid(),
+            Some(FISSION_NUCLEAR_WASTE)
+        );
+        assert_eq!(
+            FissionPortMode::OutputCoolant.output_fluid(),
+            Some(FISSION_STEAM)
+        );
+    }
+
+    #[test]
+    fn the_port_buffer_takes_only_its_own_fluid_up_to_its_capacity() {
+        let mut port = FissionPort::new();
+        assert_eq!(port.amount, 0);
+        assert_eq!(port.insert(FISSION_STEAM, 500), 500);
+        assert_eq!(port.fluid.as_deref(), Some(FISSION_STEAM));
+        // Another fluid is refused while the tank holds one.
+        assert_eq!(port.insert("minecraft:water", 500), 0);
+        assert_eq!(port.amount, 500);
+        // The capacity clamps.
+        assert_eq!(
+            port.insert(FISSION_STEAM, FissionPort::CAPACITY),
+            FissionPort::CAPACITY - 500
+        );
+        assert_eq!(port.amount, FissionPort::CAPACITY);
+        assert_eq!(port.insert(FISSION_STEAM, 1), 0);
+        // Taking empties it and clears the fluid.
+        let (fluid, took) = port.take(123);
+        assert_eq!((fluid.as_deref(), took), (Some(FISSION_STEAM), 123));
+        let (fluid, took) = port.take(FissionPort::CAPACITY);
+        assert_eq!(
+            (fluid.as_deref(), took),
+            (Some(FISSION_STEAM), FissionPort::CAPACITY - 123)
+        );
+        assert_eq!(port, FissionPort::new());
+        assert_eq!(port.take(1), (None, 0));
+    }
+
+    #[test]
+    fn emitting_steam_and_waste_moves_only_what_fits() {
+        let mut reactor = FissionReactor::new();
+        reactor.form(
+            FissionShape {
+                min: [2, 2, 2],
+                max: [4, 5, 4],
+                assemblies: 1,
+                surface_area: 6,
+            },
+            AMBIENT_TEMPERATURE,
+        );
+        reactor.steam = 1_000;
+        reactor.waste = 400;
+        assert_eq!(reactor.emit_steam(0), 0, "no room: nothing leaves");
+        assert_eq!(reactor.steam, 1_000);
+        assert_eq!(reactor.emit_steam(300), 300);
+        assert_eq!(reactor.steam, 700);
+        assert_eq!(
+            reactor.emit_steam(10_000),
+            700,
+            "the tank empties, not more"
+        );
+        assert_eq!(reactor.steam, 0);
+        assert_eq!(reactor.emit_waste(100), 100);
+        assert_eq!(reactor.waste, 300);
+        assert_eq!(reactor.emit_waste(i64::MAX), 300);
+        assert_eq!(reactor.waste, 0);
+    }
+
+    #[test]
+    fn the_environment_loss_steadies_the_temperature() {
+        let mut reactor = FissionReactor::new();
+        reactor.form(
+            FissionShape {
+                min: [2, 2, 2],
+                max: [4, 5, 4],
+                assemblies: 1,
+                surface_area: 6,
+            },
+            AMBIENT_TEMPERATURE,
+        );
+        reactor.heat = reactor.heat_capacity() * 2_000.0;
+        let hot = reactor.temperature();
+        reactor.tick(AMBIENT_TEMPERATURE);
+        assert!(reactor.temperature() < hot);
+        assert!(reactor.environment_loss > 0.0);
+    }
+
+    #[test]
+    fn damage_grows_past_the_damage_temperature_and_repairs_below_it() {
+        let mut reactor = FissionReactor::new();
+        reactor.form(
+            FissionShape {
+                min: [2, 2, 2],
+                max: [4, 5, 4],
+                assemblies: 1,
+                surface_area: 6,
+            },
+            AMBIENT_TEMPERATURE,
+        );
+        reactor.heat = reactor.heat_capacity() * 1_500.0;
+        reactor.tick(AMBIENT_TEMPERATURE);
+        assert!(reactor.damage > 0.0, "damage at 1500 K: {}", reactor.damage);
+        let damaged = reactor.damage;
+        reactor.heat = reactor.heat_capacity() * AMBIENT_TEMPERATURE;
+        reactor.tick(AMBIENT_TEMPERATURE);
+        assert!(reactor.damage < damaged, "it repairs below 1200 K");
+    }
+}
+
+// ---- Industrial Turbine (the multiblock) ----
+
+/// The smallest turbine footprint along x/z
+/// (`TurbineValidator`'s min bounds, `VoxelCuboid(5, 3, 5)`).
+pub const TURBINE_MIN_LENGTH: i32 = 5;
+
+/// The smallest turbine height (`TurbineValidator`'s min bounds).
+pub const TURBINE_MIN_HEIGHT: i32 = 3;
+
+/// The largest turbine footprint along x/z (`VoxelCuboid(17, 18, 17)`).
+pub const TURBINE_MAX_LENGTH: i32 = 17;
+
+/// The largest turbine height.
+pub const TURBINE_MAX_HEIGHT: i32 = 18;
+
+/// `TurbineValidator.MAX_BLADES`: the blade count the energy multiplier is
+/// normalised against.
+pub const TURBINE_MAX_BLADES: i32 = 28;
+
+/// `GeneralConfig.maxEnergyPerSteam` default `10`: FE a mB of steam can make
+/// at the maximum blade count.
+pub const TURBINE_MAX_ENERGY_PER_STEAM: f64 = 10.0;
+
+/// `GeneratorsConfig.turbineBladesPerCoil` default `4`: how many blades one
+/// electromagnetic coil supports.
+pub const TURBINE_BLADES_PER_COIL: i32 = 4;
+
+/// `GeneratorsConfig.turbineVentChemicalFlow` default `32,000` mB/t: the
+/// steam one vent can pass.
+pub const TURBINE_VENT_CHEMICAL_FLOW: f64 = 32_000.0;
+
+/// `GeneratorsConfig.turbineDisperserChemicalFlow` default `1,280` mB/t: the
+/// steam one disperser can spread.
+pub const TURBINE_DISPERSER_CHEMICAL_FLOW: f64 = 1_280.0;
+
+/// `GeneratorsConfig.turbineChemicalPerTank` default `64,000` mB: steam
+/// capacity a block of the lower volume contributes.
+pub const TURBINE_CHEMICAL_PER_TANK: i64 = 64_000;
+
+/// `GeneratorsConfig.turbineEnergyCapacityPerVolume` default `16,000,000`
+/// FE: energy capacity a shell block contributes.
+pub const TURBINE_ENERGY_CAPACITY_PER_VOLUME: i64 = 16_000_000;
+
+/// `GeneratorsConfig.condenserRate` default `64,000` mB/t: the water one
+/// saturating condenser returns.
+pub const TURBINE_CONDENSER_RATE: i32 = 64_000;
+
+/// The water one vent's block entity tank holds, in mB. Upstream's vent tank
+/// is the multiblock's (`condensers x condenserRate`, output-only); the pin's
+/// fluid capability is per block, so each vent carries one condenser's share
+/// and the controller hands its vent tank over to them every tick.
+pub const TURBINE_VENT_TANK: i32 = TURBINE_CONDENSER_RATE;
+
+/// The blades one rotor houses: upstream's `TileEntityTurbineRotor` cap,
+/// installed with the Turbine Blade item.
+pub const TURBINE_BLADES_PER_ROTOR: i32 = 2;
+
+/// Install one Turbine Blade on a rotor housing `housed`: the new count, or
+/// `None` when the rotor already houses [`TURBINE_BLADES_PER_ROTOR`] (the
+/// jar's `addBlade` cap; a corrupt saved count past it takes none).
+#[must_use]
+pub fn blade_install(housed: i32) -> Option<i32> {
+    if housed < TURBINE_BLADES_PER_ROTOR {
+        Some(housed.clamp(0, TURBINE_BLADES_PER_ROTOR) + 1)
+    } else {
+        None
+    }
+}
+
+/// What a click on a rotor holds, as its use rule sees it
+/// (`BlockTurbineRotor.useItemOn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BladeHeld {
+    /// An empty hand.
+    Empty,
+    /// A Turbine Blade stack.
+    Blade,
+    /// Anything else.
+    Other,
+}
+
+/// How the rotor was clicked: the use key, or with sneak held
+/// (`player.isShiftKeyDown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RotorClick {
+    /// A plain right click.
+    Use,
+    /// A right click with sneak held.
+    Sneak,
+}
+
+/// What one click on a rotor housing some blades changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BladeChange {
+    /// The rotor houses this many blades after the click.
+    Install(i32),
+    /// The rotor houses this many blades after the click, and one blade
+    /// goes back to the clicker.
+    Remove(i32),
+    /// Nothing changes.
+    None,
+}
+
+/// The jar's click rule: sneak takes one blade back (with an empty hand or a
+/// blade stack), otherwise a blade installs one up to the cap.
+#[must_use]
+pub fn blade_use(housed: i32, click: RotorClick, held: BladeHeld) -> BladeChange {
+    let housed = housed.clamp(0, TURBINE_BLADES_PER_ROTOR);
+    match click {
+        RotorClick::Sneak => match (housed, held) {
+            (housed, BladeHeld::Empty | BladeHeld::Blade) if housed > 0 => {
+                BladeChange::Remove(housed - 1)
+            }
+            _ => BladeChange::None,
+        },
+        RotorClick::Use => match (blade_install(housed), held) {
+            (Some(after), BladeHeld::Blade) => BladeChange::Install(after),
+            _ => BladeChange::None,
+        },
+    }
+}
+
+/// The blades a broken rotor gives back: every housed blade, as
+/// `TileEntityTurbineRotor.blockRemoved` pops `getHousedBlades()` of the item.
+#[must_use]
+pub fn blade_drops(housed: i32) -> i32 {
+    housed.clamp(0, TURBINE_BLADES_PER_ROTOR)
+}
+
+/// `Mth.EPSILON`: below this energy multiplier no steam flows.
+pub const TURBINE_ROTATION_EPSILON: f64 = 1.0e-5;
+
+/// The steam fluid id, the one the fission port declares and the turbine
+/// valve's inlet tank carries.
+pub const STEAM_FLUID: &str = FISSION_STEAM;
+
+/// Whether `fluid` is steam (`TurbineChemicalTank` takes nothing else).
+#[must_use]
+pub fn is_steam(fluid: &str) -> bool {
+    fluid == STEAM_FLUID
+}
+
+/// What a tank holding `amount` mB of `fluid` adds to a turbine with
+/// `capacity` mB of room: steam only, clamped to the room (a foreign fluid
+/// adds nothing, and is not consumed).
+#[must_use]
+pub fn steam_in(fluid: &str, amount: i64, capacity: i64) -> i64 {
+    if is_steam(fluid) {
+        amount.clamp(0, capacity.max(0))
+    } else {
+        0
+    }
+}
+
+/// One cell of a candidate turbine box, as the validator sees it.
+///
+/// The pressure disperser is the multiblock's other interior block upstream;
+/// this port does not carry it (it is the parent mod's block), so no variant
+/// names it (recorded in `notes.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurbineCell {
+    /// Nothing (the interior).
+    Air,
+    /// `mekanismgenerators:turbine_casing`.
+    Casing,
+    /// `mekanismgenerators:turbine_valve`.
+    Valve,
+    /// `mekanismgenerators:turbine_vent`.
+    Vent,
+    /// `mekanismgenerators:turbine_rotor` with the blades its block entity
+    /// houses (clamped to the rotor's cap by the validator).
+    Rotor {
+        /// The blades saved on this rotor (`TileEntityTurbineRotor.blades`).
+        blades: i32,
+    },
+    /// `mekanismgenerators:rotational_complex`.
+    Complex,
+    /// `mekanismgenerators:electromagnetic_coil`.
+    Coil,
+    /// `mekanismgenerators:saturating_condenser`.
+    Condenser,
+    /// Anything else in the level.
+    Foreign,
+}
+
+impl TurbineCell {
+    /// Whether it may be part of the shell: casing, valve or vent
+    /// (`getCasingType` FRAME/VALVE/OTHER).
+    fn is_shell(self) -> bool {
+        matches!(self, Self::Casing | Self::Valve | Self::Vent)
+    }
+
+    /// Whether it may be a frame (edge) block: the validator requires edges
+    /// to be casing (`StructureRequirement.FRAME`).
+    fn is_frame(self) -> bool {
+        self == Self::Casing
+    }
+
+    /// Whether it may stand inside (`validateInner` minus the disperser this
+    /// port does not carry).
+    fn is_inner_ok(self) -> bool {
+        matches!(
+            self,
+            Self::Air | Self::Rotor { .. } | Self::Complex | Self::Coil | Self::Condenser
+        )
+    }
+}
+
+/// Whether `pos` lies on the boundary of the box `min..=max` (the shell).
+#[must_use]
+pub fn turbine_is_boundary(min: [i32; 3], max: [i32; 3], pos: [i32; 3]) -> bool {
+    (0..3).any(|axis| pos[axis] == min[axis] || pos[axis] == max[axis])
+}
+
+/// Whether `pos` lies on an edge of the box (two or more boundary axes), the
+/// frame the validator requires to be casing.
+#[must_use]
+pub fn turbine_is_edge(min: [i32; 3], max: [i32; 3], pos: [i32; 3]) -> bool {
+    (0..3)
+        .filter(|&axis| pos[axis] == min[axis] || pos[axis] == max[axis])
+        .count()
+        >= 2
+}
+
+/// Why a candidate turbine did not form, mirroring the jar's turbine lang
+/// keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurbineFormationError {
+    /// The connected shell is smaller than 5x3x5.
+    TooSmall { size: [i32; 3] },
+    /// The connected shell is larger than 17x18x17.
+    TooLarge,
+    /// A boundary position is not a shell block (casing/valve/vent), or an
+    /// edge is not casing.
+    NotAShell([i32; 3]),
+    /// An interior position is neither air nor a turbine machine block.
+    InvalidInner([i32; 3]),
+    /// The length or the width is even.
+    EvenLength,
+    /// A rotational complex is off the centre or there is more than one.
+    BadComplex([i32; 3]),
+    /// No rotational complex at all.
+    MissingComplex,
+    /// The structure is too narrow for the rotor span.
+    TooNarrow,
+    /// No electromagnetic coil.
+    MissingCoils,
+    /// A turbine rotor is off the centre line.
+    BadRotor([i32; 3]),
+    /// A gap in the rotor stack under the complex.
+    RotorsNotContiguous([i32; 3]),
+    /// The rotor stack houses no blades.
+    NoBlades,
+    /// A rotor outside the contiguous stack under the complex.
+    BadRotors([i32; 3]),
+    /// Coils that are not connected to the complex.
+    MalformedCoils,
+    /// A vent below the complex.
+    VentBelowComplex([i32; 3]),
+    /// No vent at all.
+    MissingVents,
+    /// A saturating condenser at or below the rotational complex.
+    CondenserBelowComplex([i32; 3]),
+}
+
+impl TurbineFormationError {
+    /// The line the controller's readout prints, in the jar's wording.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match *self {
+            Self::TooSmall { size } => format!(
+                "Couldn't form, the structure is smaller than 5x3x5: {}x{}x{}.",
+                size[0], size[1], size[2]
+            ),
+            Self::TooLarge => "Couldn't form, the structure is larger than 17x18x17.".to_owned(),
+            Self::NotAShell([x, y, z]) => {
+                format!("Couldn't form, invalid frame or wall block at {x},{y},{z}.")
+            }
+            Self::InvalidInner([x, y, z]) => {
+                format!("Couldn't form, invalid inner block at {x},{y},{z}.")
+            }
+            Self::EvenLength => {
+                "Couldn't form, width and length of structure must be odd.".to_owned()
+            }
+            Self::BadComplex([x, y, z]) => format!(
+                "Couldn't form, found improperly placed Rotational Complex at {x}, {y}, {z}. \
+                 Complex must be centered above Turbine Rotors."
+            ),
+            Self::MissingComplex => "Couldn't form, no Rotational Complex present.".to_owned(),
+            Self::TooNarrow => {
+                "Couldn't form, structure is too narrow to support turbine size.".to_owned()
+            }
+            Self::MissingCoils => "Couldn't form, no Electromagnetic Coils present.".to_owned(),
+            Self::BadRotor([x, y, z]) => format!(
+                "Couldn't form, found invalid Turbine Rotor at {x}, {y}, {z}. Turbine Rotors \
+                 must be centered below Rotational Complex."
+            ),
+            Self::RotorsNotContiguous([x, y, z]) => {
+                format!("Couldn't form, rotors are invalid (non-contiguous) at {x},{y},{z}.")
+            }
+            Self::NoBlades => {
+                "Couldn't form, no blades are present on the Turbine Rotor.".to_owned()
+            }
+            Self::BadRotors([x, y, z]) => {
+                format!("Couldn't form, invalid Turbine Rotor arrangement at {x},{y},{z}.")
+            }
+            Self::MalformedCoils => "Couldn't form, Electromagnetic Coil arrangement is \
+                 malformed. Coils must be connected to Rotational Complex and adjacently \
+                 connected."
+                .to_owned(),
+            Self::VentBelowComplex([x, y, z]) => format!(
+                "Couldn't form, found a Turbine Vent below Pressure Disperser layer at \
+                 {x}, {y}, {z}. Vents must be at or above vertical position of disperser layer."
+            ),
+            Self::MissingVents => "Couldn't form, no Turbine Vents present.".to_owned(),
+            Self::CondenserBelowComplex([x, y, z]) => format!(
+                "Couldn't form, found improperly placed Saturating Condenser at {x}, {y}, {z}. \
+                 Saturating Condensers must be above Pressure Disperser layer."
+            ),
+        }
+    }
+}
+
+/// A formed turbine's measured shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurbineShape {
+    /// The lowest corner of the cuboid.
+    pub min: [i32; 3],
+    /// The highest corner of the cuboid.
+    pub max: [i32; 3],
+    /// The rotational complex's position (centred in x/z).
+    pub complex: [i32; 3],
+    /// Blades housed on the rotor stack.
+    pub blades: i32,
+    /// Connected electromagnetic coils.
+    pub coils: i32,
+    /// Turbine vents on the shell.
+    pub vents: i32,
+    /// Saturating condensers counted in the scan.
+    pub condensers: i32,
+    /// `length x width x rotor height`, the steam tank's volume base.
+    pub lower_volume: i32,
+}
+
+impl TurbineShape {
+    /// The cuboid's size along each axis.
+    #[must_use]
+    pub fn size(&self) -> [i32; 3] {
+        [
+            self.max[0] - self.min[0] + 1,
+            self.max[1] - self.min[1] + 1,
+            self.max[2] - self.min[2] + 1,
+        ]
+    }
+
+    /// The structure's length (x).
+    #[must_use]
+    pub fn length(&self) -> i32 {
+        self.size()[0]
+    }
+
+    /// The structure's width (z).
+    #[must_use]
+    pub fn width(&self) -> i32 {
+        self.size()[2]
+    }
+
+    /// The multiblock's volume: every shell block (`locations.size()`).
+    #[must_use]
+    pub fn volume(&self) -> i32 {
+        let [x, y, z] = self.size();
+        x * y * z - (x - 2) * (y - 2) * (z - 2)
+    }
+
+    /// `getDispersers`: the geometric disperser count of the plane at the
+    /// complex's height, `(length - 2) x (width - 2) - 1`.
+    #[must_use]
+    pub fn dispersers(&self) -> i32 {
+        (self.length() - 2) * (self.width() - 2) - 1
+    }
+}
+
+/// The six axis directions, in vanilla's enumeration order.
+const TURBINE_DIRECTIONS: [[i32; 3]; 6] = [
+    [-1, 0, 0],
+    [1, 0, 0],
+    [0, -1, 0],
+    [0, 1, 0],
+    [0, 0, -1],
+    [0, 0, 1],
+];
+
+/// Validate a candidate industrial turbine around `origin` (the clicked
+/// casing).
+///
+/// The port's own formation protocol: the connected shell of casing/valve/vent
+/// blocks is flooded from `origin`, its bounding box must be 5..17 along x/z
+/// and 3..18 along y, every boundary position must be a shell block (edges
+/// casing), every interior position air or a turbine machine block, and
+/// `TurbineValidator.postcheck`'s rules then hold: odd length and width, one
+/// rotational complex centred in x/z, a contiguous rotor stack under it, coils
+/// connected to it, vents at or above it.
+///
+/// The pressure-disperser plane is not part of this port (the disperser is
+/// the parent mod's block, which this package cannot register); its rule is
+/// recorded as a gap in `notes.md`. The saturating condensers are counted and
+/// each must sit above the rotational complex, as upstream.
+///
+/// # Errors
+///
+/// Every rule above has its own [`TurbineFormationError`].
+pub fn turbine_validate<F>(origin: [i32; 3], at: F) -> Result<TurbineShape, TurbineFormationError>
+where
+    F: FnMut([i32; 3]) -> TurbineCell,
+{
+    let mut at = at;
+    let mut seen: std::collections::HashSet<[i32; 3]> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<[i32; 3]> = std::collections::VecDeque::new();
+    if !at(origin).is_shell() {
+        return Err(TurbineFormationError::NotAShell(origin));
+    }
+    seen.insert(origin);
+    queue.push_back(origin);
+    let mut min = origin;
+    let mut max = origin;
+    while let Some(pos) = queue.pop_front() {
+        for [dx, dy, dz] in TURBINE_DIRECTIONS {
+            let next = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+            if seen.contains(&next) || !at(next).is_shell() {
+                continue;
+            }
+            let mut next_min = min;
+            let mut next_max = max;
+            for axis in 0..3 {
+                next_min[axis] = min[axis].min(next[axis]);
+                next_max[axis] = max[axis].max(next[axis]);
+                let limit = if axis == 1 {
+                    TURBINE_MAX_HEIGHT
+                } else {
+                    TURBINE_MAX_LENGTH
+                };
+                if next_max[axis] - next_min[axis] + 1 > limit {
+                    return Err(TurbineFormationError::TooLarge);
+                }
+            }
+            seen.insert(next);
+            queue.push_back(next);
+            min = next_min;
+            max = next_max;
+        }
+        if seen.len() > (TURBINE_MAX_LENGTH * TURBINE_MAX_LENGTH * TURBINE_MAX_HEIGHT) as usize {
+            return Err(TurbineFormationError::TooLarge);
+        }
+    }
+    let size = [
+        max[0] - min[0] + 1,
+        max[1] - min[1] + 1,
+        max[2] - min[2] + 1,
+    ];
+    if size[0] < TURBINE_MIN_LENGTH || size[2] < TURBINE_MIN_LENGTH || size[1] < TURBINE_MIN_HEIGHT
+    {
+        return Err(TurbineFormationError::TooSmall { size });
+    }
+    let mut complexes: Vec<[i32; 3]> = Vec::new();
+    let mut rotors: std::collections::BTreeMap<[i32; 3], i32> = std::collections::BTreeMap::new();
+    let mut coils: std::collections::BTreeSet<[i32; 3]> = std::collections::BTreeSet::new();
+    let mut vents: Vec<[i32; 3]> = Vec::new();
+    let mut condensers: Vec<[i32; 3]> = Vec::new();
+    for x in min[0]..=max[0] {
+        for y in min[1]..=max[1] {
+            for z in min[2]..=max[2] {
+                let pos = [x, y, z];
+                let cell = at(pos);
+                if turbine_is_boundary(min, max, pos) {
+                    let ok = if turbine_is_edge(min, max, pos) {
+                        cell.is_frame()
+                    } else {
+                        cell.is_shell()
+                    };
+                    if !ok {
+                        return Err(TurbineFormationError::NotAShell(pos));
+                    }
+                    if cell == TurbineCell::Vent {
+                        vents.push(pos);
+                    }
+                } else {
+                    if !cell.is_inner_ok() {
+                        return Err(TurbineFormationError::InvalidInner(pos));
+                    }
+                    match cell {
+                        TurbineCell::Rotor { blades } => {
+                            rotors.insert(pos, blades.clamp(0, TURBINE_BLADES_PER_ROTOR));
+                        }
+                        TurbineCell::Complex => complexes.push(pos),
+                        TurbineCell::Coil => {
+                            coils.insert(pos);
+                        }
+                        TurbineCell::Condenser => condensers.push(pos),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let length = size[0];
+    let width = size[2];
+    if length % 2 == 0 || width % 2 == 0 {
+        return Err(TurbineFormationError::EvenLength);
+    }
+    let center_x = min[0] + (length - 1) / 2;
+    let center_z = min[2] + (width - 1) / 2;
+    let complex = match complexes.as_slice() {
+        [one] if one[0] == center_x && one[2] == center_z => *one,
+        [one, ..] => return Err(TurbineFormationError::BadComplex(*one)),
+        [] => return Err(TurbineFormationError::MissingComplex),
+    };
+    if let Some(rotor) = rotors
+        .keys()
+        .find(|pos| pos[0] != center_x || pos[2] != center_z)
+    {
+        return Err(TurbineFormationError::BadRotor(*rotor));
+    }
+    let rotor_span = complex[1] - min[1] + 1;
+    let inner_radius = (length.min(width) - 3) / 2;
+    if inner_radius < rotor_span / 4 {
+        return Err(TurbineFormationError::TooNarrow);
+    }
+    if coils.is_empty() {
+        return Err(TurbineFormationError::MissingCoils);
+    }
+    // Every saturating condenser is above the complex (upstream allows them at
+    // the complex's height or higher; `<=` fails).
+    for &pos in &condensers {
+        if pos[1] <= complex[1] {
+            return Err(TurbineFormationError::CondenserBelowComplex(pos));
+        }
+    }
+    let mut turbine_height = 0_i32;
+    let mut blades = 0_i32;
+    let mut y = complex[1] - 1;
+    while y > min[1] {
+        let pos = [center_x, y, center_z];
+        let Some(housed) = rotors.remove(&pos) else {
+            return Err(TurbineFormationError::RotorsNotContiguous(pos));
+        };
+        turbine_height += 1;
+        blades += housed;
+        y -= 1;
+    }
+    if let Some(left) = rotors.keys().next() {
+        return Err(TurbineFormationError::BadRotors(*left));
+    }
+    if blades == 0 {
+        return Err(TurbineFormationError::NoBlades);
+    }
+    let connected = explore_coils(complex, min, max, &mut at);
+    let coils_found = i32::try_from(coils.len()).unwrap_or(i32::MAX);
+    if coils_found > connected {
+        return Err(TurbineFormationError::MalformedCoils);
+    }
+    if vents.is_empty() {
+        return Err(TurbineFormationError::MissingVents);
+    }
+    if let Some(below) = vents.iter().find(|pos| pos[1] < complex[1]) {
+        return Err(TurbineFormationError::VentBelowComplex(*below));
+    }
+    let vents_found = i32::try_from(vents.len()).unwrap_or(i32::MAX);
+    let condensers_found = i32::try_from(condensers.len()).unwrap_or(i32::MAX);
+    Ok(TurbineShape {
+        min,
+        max,
+        complex,
+        blades,
+        coils: connected,
+        vents: vents_found,
+        condensers: condensers_found,
+        lower_volume: length * width * turbine_height,
+    })
+}
+
+/// `FormationProtocol.explore` from the cell above the complex: the connected
+/// component of electromagnetic coils, bounded by the turbine box.
+fn explore_coils<F>(complex: [i32; 3], min: [i32; 3], max: [i32; 3], at: &mut F) -> i32
+where
+    F: FnMut([i32; 3]) -> TurbineCell,
+{
+    let start = [complex[0], complex[1] + 1, complex[2]];
+    if at(start) != TurbineCell::Coil {
+        return 0;
+    }
+    let mut seen: std::collections::HashSet<[i32; 3]> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<[i32; 3]> = std::collections::VecDeque::new();
+    seen.insert(start);
+    queue.push_back(start);
+    while let Some(pos) = queue.pop_front() {
+        for [dx, dy, dz] in TURBINE_DIRECTIONS {
+            let next = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+            if next[0] < min[0]
+                || next[0] > max[0]
+                || next[1] < min[1]
+                || next[1] > max[1]
+                || next[2] < min[2]
+                || next[2] > max[2]
+            {
+                continue;
+            }
+            if seen.contains(&next) || at(next) != TurbineCell::Coil {
+                continue;
+            }
+            seen.insert(next);
+            queue.push_back(next);
+        }
+    }
+    i32::try_from(seen.len()).unwrap_or(i32::MAX)
+}
+
+/// What one turbine tick measured, for the readout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurbineTick {
+    /// Steam spent this tick (mB), upstream's `clientFlow`.
+    pub flow: i64,
+    /// FE made this tick, upstream's inserted `energyMultiplier x rate`.
+    pub production: i64,
+    /// Water returned to the vent tank this tick (0 without condensers).
+    pub water: i64,
+}
+
+/// A formed turbine's saved state (the controller's multiblock data).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Turbine {
+    /// Whether a formation scan last succeeded.
+    pub formed: bool,
+    /// The formed cuboid's corners.
+    pub min: [i32; 3],
+    pub max: [i32; 3],
+    /// The rotational complex's position.
+    pub complex: [i32; 3],
+    /// Blades, coils, vents and condensers from the scan.
+    pub blades: i32,
+    pub coils: i32,
+    pub vents: i32,
+    pub condensers: i32,
+    /// The volume base of the steam tank.
+    pub lower_volume: i32,
+    /// Steam (mB), upstream's chemical tank.
+    pub steam: i64,
+    /// Stored FE, upstream's energy container.
+    pub energy: i64,
+    /// Water in the vent tank (mB).
+    pub water: i64,
+    /// The last tick's flow and production.
+    pub flow: i64,
+    pub production: i64,
+}
+
+impl Turbine {
+    /// An unformed turbine.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adopt a formed shape: the shell count sets the energy capacity and the
+    /// lower volume the steam capacity; contents are clamped into them.
+    pub fn form(&mut self, shape: TurbineShape) {
+        self.formed = true;
+        self.min = shape.min;
+        self.max = shape.max;
+        self.complex = shape.complex;
+        self.blades = shape.blades;
+        self.coils = shape.coils;
+        self.vents = shape.vents;
+        self.condensers = shape.condensers;
+        self.lower_volume = shape.lower_volume;
+        self.steam = self.steam.clamp(0, self.steam_capacity());
+        self.energy = self.energy.clamp(0, self.energy_capacity());
+        self.water = self.water.clamp(0, self.vent_capacity());
+    }
+
+    /// Lose the structure: no more conversion until it forms again.
+    pub fn unform(&mut self) {
+        self.formed = false;
+        self.flow = 0;
+        self.production = 0;
+    }
+
+    /// The formed size along each axis, or zero when unformed.
+    #[must_use]
+    pub fn size(&self) -> [i32; 3] {
+        if !self.formed {
+            return [0; 3];
+        }
+        [
+            self.max[0] - self.min[0] + 1,
+            self.max[1] - self.min[1] + 1,
+            self.max[2] - self.min[2] + 1,
+        ]
+    }
+
+    /// The structure's length (x) and width (z).
+    #[must_use]
+    pub fn length(&self) -> i32 {
+        self.size()[0]
+    }
+
+    #[must_use]
+    pub fn width(&self) -> i32 {
+        self.size()[2]
+    }
+
+    /// The shell block count, `locations.size()`.
+    #[must_use]
+    pub fn volume(&self) -> i32 {
+        if !self.formed {
+            return 0;
+        }
+        let [x, y, z] = self.size();
+        x * y * z - (x - 2) * (y - 2) * (z - 2)
+    }
+
+    /// `getDispersers`: `(length - 2) x (width - 2) - 1`, 0 when unformed
+    /// (upstream only asks a formed multiblock).
+    #[must_use]
+    pub fn dispersers(&self) -> i32 {
+        if !self.formed {
+            return 0;
+        }
+        (self.length() - 2) * (self.width() - 2) - 1
+    }
+
+    /// `getSteamCapacity`: `lowerVolume x chemicalPerTank`.
+    #[must_use]
+    pub fn steam_capacity(&self) -> i64 {
+        i64::from(self.lower_volume) * TURBINE_CHEMICAL_PER_TANK
+    }
+
+    /// `getEnergyCapacity`: `volume x energyCapacityPerVolume`.
+    #[must_use]
+    pub fn energy_capacity(&self) -> i64 {
+        i64::from(self.volume()) * TURBINE_ENERGY_CAPACITY_PER_VOLUME
+    }
+
+    /// The vent tank's capacity: `condensers x condenserRate` when formed.
+    #[must_use]
+    pub fn vent_capacity(&self) -> i64 {
+        i64::from(self.condensers) * i64::from(TURBINE_CONDENSER_RATE)
+    }
+
+    /// The FE a mB of steam makes:
+    /// `(maxEnergyPerSteam / MAX_BLADES) x min(blades, coils x bladesPerCoil)`.
+    #[must_use]
+    pub fn energy_multiplier(&self) -> f64 {
+        (TURBINE_MAX_ENERGY_PER_STEAM / f64::from(TURBINE_MAX_BLADES))
+            * f64::from(
+                self.blades
+                    .min(self.coils.saturating_mul(TURBINE_BLADES_PER_COIL)),
+            )
+    }
+
+    /// The steam rate the structure can pass at full steam:
+    /// `min(lowerVolume x dispersers x disperserFlow, vents x ventFlow)`.
+    #[must_use]
+    pub fn max_flow_rate(&self) -> f64 {
+        (f64::from(self.lower_volume)
+            * f64::from(self.dispersers())
+            * TURBINE_DISPERSER_CHEMICAL_FLOW)
+            .min(f64::from(self.vents) * TURBINE_VENT_CHEMICAL_FLOW)
+    }
+
+    /// The FE a tick could make at full steam and an empty buffer.
+    #[must_use]
+    pub fn max_production(&self) -> i64 {
+        (self.energy_multiplier() * self.max_flow_rate()) as i64
+    }
+
+    /// Fill the steam tank, clamped to its capacity. Answers what is stored.
+    pub fn set_steam(&mut self, mb: i64) -> i64 {
+        self.steam = mb.clamp(0, self.steam_capacity());
+        self.steam
+    }
+
+    /// Move the vent tank's water into one vent's tank, up to `room` mB (the
+    /// room that vent block entity has). Answers what moved.
+    ///
+    /// Upstream's vents expose the multiblock's one vent tank to pipes. Here
+    /// each vent is its own tank, so the controller hands its water over every
+    /// tick and the vent emits it; a negative room moves nothing.
+    pub fn vent_out(&mut self, room: i64) -> i64 {
+        let moved = self.water.clamp(0, room.max(0));
+        self.water -= moved;
+        moved
+    }
+
+    /// One server tick: the jar's `TurbineMultiblockData.tick` conversion.
+    ///
+    /// Upstream's chemical and energy containers are the saved `steam` and
+    /// `energy` here; the vent tank's water is `water` (0 without condensers).
+    pub fn tick(&mut self) -> TurbineTick {
+        if !self.formed {
+            self.flow = 0;
+            self.production = 0;
+            return TurbineTick::default();
+        }
+        let energy_needed = self.energy_capacity() - self.energy;
+        let stored = self.steam;
+        let mut flow = 0_i64;
+        let mut production = 0_i64;
+        let mut water = 0_i64;
+        if stored > 0 && energy_needed > 0 {
+            let multiplier = self.energy_multiplier();
+            if multiplier >= TURBINE_ROTATION_EPSILON {
+                let capacity = self.steam_capacity();
+                let proportion = if capacity > 0 {
+                    stored as f64 / capacity as f64
+                } else {
+                    0.0
+                };
+                let rate_cap = self.max_flow_rate();
+                let rate = (stored as f64)
+                    .min(rate_cap)
+                    .min(energy_needed as f64 / multiplier)
+                    * proportion;
+                flow = rate as i64;
+                if flow > 0 {
+                    production = ((multiplier * rate) as i64).min(energy_needed);
+                    self.energy += production;
+                    self.steam -= flow;
+                    let vent_room = self.vent_capacity();
+                    let room = vent_room.saturating_sub(self.water);
+                    water = (rate as i64).clamp(0, vent_room).min(room);
+                    self.water += water;
+                }
+            }
+        }
+        self.flow = flow;
+        self.production = production;
+        TurbineTick {
+            flow,
+            production,
+            water,
+        }
+    }
+}
+
+// ---- Fusion Reactor (the multiblock) ----
+
+/// The fusion reactor's fixed edge: `FusionReactorValidator`'s minimum and
+/// maximum bounds are both `VoxelCuboid(5, 5, 5)`.
+pub const FUSION_SIZE: i32 = 5;
+
+/// The controller's offset from the cuboid's minimum corner: the top face
+/// centre (`(min.x + 2, max.y, min.z + 2)` in the validator).
+pub const FUSION_CONTROLLER_OFFSET: [i32; 3] = [2, 4, 2];
+
+/// `FusionReactorMultiblockData.burnTemperature`: the plasma must reach this
+/// before D-T fuel burns.
+pub const FUSION_BURN_TEMPERATURE: f64 = 100_000_000.0;
+
+/// `burnRatio` (1).
+pub const FUSION_BURN_RATIO: f64 = 1.0;
+
+/// `plasmaHeatCapacity` (100).
+pub const FUSION_PLASMA_HEAT_CAPACITY: f64 = 100.0;
+
+/// `plasmaCaseConductivity` (0.2).
+pub const FUSION_PLASMA_CASE_CONDUCTIVITY: f64 = 0.2;
+
+/// `energyPerFusionFuel` default `10,000,000` J a mB.
+pub const FUSION_ENERGY_PER_FUEL: f64 = 10_000_000.0;
+
+/// `fusionThermocoupleEfficiency` default `0.05`: the share of the casing's
+/// air heat that becomes FE.
+pub const FUSION_THERMOCOUPLE_EFFICIENCY: f64 = 0.05;
+
+/// `fusionCasingThermalConductivity` default `0.1`.
+pub const FUSION_CASING_THERMAL_CONDUCTIVITY: f64 = 0.1;
+
+/// `fusionWaterHeatingRatio` default `0.3`.
+pub const FUSION_WATER_HEATING_RATIO: f64 = 0.3;
+
+/// `fusionFuelCapacity` default `1,000` mB for each chemical tank.
+pub const FUSION_FUEL_CAPACITY: i64 = 1_000;
+
+/// `fusionEnergyCapacity` default `1,000,000,000` FE.
+pub const FUSION_ENERGY_CAPACITY: i64 = 1_000_000_000;
+
+/// `fusionWaterPerInjection` default `1,000,000` mB: water capacity a unit of
+/// injection rate adds.
+pub const FUSION_WATER_PER_INJECTION: i64 = 1_000_000;
+
+/// `fusionSteamPerInjection` default `100,000,000` mB.
+pub const FUSION_STEAM_PER_INJECTION: i64 = 100_000_000;
+
+/// `injectionRate` default `2`.
+pub const FUSION_DEFAULT_INJECTION_RATE: i32 = 2;
+
+/// `FusionReactorMultiblockData.MAX_INJECTION`: the GUI's cap on the rate.
+pub const FUSION_MAX_INJECTION: i32 = 98;
+
+/// `HeatUtils.getSteamEnergyEfficiency()` (0.2).
+pub const FUSION_STEAM_ENERGY_EFFICIENCY: f64 = 0.2;
+
+/// `HeatUtils.getWaterThermalEnthalpy()`: `maxEnergyPerSteam`, default 10.
+pub const FUSION_WATER_THERMAL_ENTHALPY: f64 = 10.0;
+
+/// `Mth.EPSILON`: heat transfers below this are skipped and the pending heat
+/// carries to the next tick (`BasicHeatCapacitor.update`).
+pub const FUSION_EPSILON: f64 = 1.0e-5;
+
+/// The per-face 5x5 wall grid (`FusionReactorValidator.ALLOWED_GRID`):
+/// 0 = IGNORED, 1 = FRAME, 2 = OTHER (any casing).
+const FUSION_ALLOWED_GRID: [[u8; 5]; 5] = [
+    [0, 0, 1, 0, 0],
+    [0, 1, 2, 1, 0],
+    [1, 2, 2, 2, 1],
+    [0, 1, 2, 1, 0],
+    [0, 0, 1, 0, 0],
+];
+
+/// One cell of a candidate fusion reactor, as the validator sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusionCell {
+    /// Nothing (the interior).
+    Air,
+    /// `mekanismgenerators:fusion_reactor_frame`.
+    Frame,
+    /// `mekanismgenerators:fusion_reactor_port`.
+    Port,
+    /// `mekanismgenerators:fusion_reactor_controller`.
+    Controller,
+    /// `mekanismgenerators:laser_focus_matrix`.
+    Laser,
+    /// Anything else in the level.
+    Foreign,
+}
+
+impl FusionCell {
+    /// Whether it is one of the reactor's own shell blocks (`getCasingType`
+    /// FRAME/VALVE/OTHER).
+    fn is_shell(self) -> bool {
+        matches!(
+            self,
+            Self::Frame | Self::Port | Self::Controller | Self::Laser
+        )
+    }
+
+    /// Whether it may stand where the grid requires a frame
+    /// (`StructureRequirement.FRAME`).
+    fn is_frame(self) -> bool {
+        self == Self::Frame
+    }
+}
+
+/// Why a candidate fusion reactor did not form, mirroring the jar's multiblock
+/// lang keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusionFormationError {
+    /// The connected shell is not exactly 5x5x5.
+    WrongSize { size: [i32; 3] },
+    /// A wall block where the grid requires a casing.
+    NotAShell([i32; 3]),
+    /// A wall block where the grid requires the frame.
+    InvalidFrame([i32; 3]),
+    /// A position inside the box that is not air.
+    InvalidInner([i32; 3]),
+    /// No controller at the top face centre.
+    NoController,
+    /// A controller away from the top face centre.
+    ControllerConflict([i32; 3]),
+}
+
+impl FusionFormationError {
+    /// The line the controller's readout prints, in the jar's wording.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match *self {
+            Self::WrongSize { size } => format!(
+                "Couldn't form, the Fusion Reactor must be exactly 5x5x5: {}x{}x{}.",
+                size[0], size[1], size[2]
+            ),
+            Self::NotAShell([x, y, z]) | Self::InvalidFrame([x, y, z]) => {
+                format!("Couldn't create frame, invalid block at {x},{y},{z}.")
+            }
+            Self::InvalidInner([x, y, z]) => {
+                format!("Inner structure contains an illegal block located at {x},{y},{z}.")
+            }
+            Self::NoController => "Couldn't form, no controller found.".to_owned(),
+            Self::ControllerConflict([x, y, z]) => {
+                format!("Controller conflict: found extra controller at {x},{y},{z}.")
+            }
+        }
+    }
+}
+
+/// A formed fusion reactor's measured shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FusionShape {
+    /// The lowest corner of the cuboid.
+    pub min: [i32; 3],
+    /// The highest corner of the cuboid.
+    pub max: [i32; 3],
+    /// The controller's position (the top face centre).
+    pub controller: [i32; 3],
+    /// Port blocks on the shell.
+    pub ports: i32,
+    /// Laser focus matrix blocks on the shell.
+    pub lasers: i32,
+}
+
+impl FusionShape {
+    /// The cuboid's size along each axis.
+    #[must_use]
+    pub fn size(&self) -> [i32; 3] {
+        [
+            self.max[0] - self.min[0] + 1,
+            self.max[1] - self.min[1] + 1,
+            self.max[2] - self.min[2] + 1,
+        ]
+    }
+
+    /// The multiblock's volume: every shell block (`locations.size()`).
+    #[must_use]
+    pub fn volume(&self) -> i32 {
+        let [x, y, z] = self.size();
+        x * y * z - (x - 2) * (y - 2) * (z - 2)
+    }
+}
+
+/// The six axis directions, in vanilla's enumeration order.
+const FUSION_DIRECTIONS: [[i32; 3]; 6] = [
+    [-1, 0, 0],
+    [1, 0, 0],
+    [0, -1, 0],
+    [0, 1, 0],
+    [0, 0, -1],
+    [0, 0, 1],
+];
+
+/// The wall requirement for `pos` on the shell of the box starting at `min`,
+/// following upstream's side priority (x, then z, then y) and the h/v mapping
+/// of `Structure.Axis`.
+fn fusion_wall_requirement(min: [i32; 3], pos: [i32; 3]) -> u8 {
+    let last = FUSION_SIZE - 1;
+    let (h, v) = if pos[0] == min[0] || pos[0] == min[0] + last {
+        // X axis: horizontal z, vertical y.
+        (pos[2] - min[2], pos[1] - min[1])
+    } else if pos[2] == min[2] || pos[2] == min[2] + last {
+        // Z axis: horizontal x, vertical y.
+        (pos[0] - min[0], pos[1] - min[1])
+    } else {
+        // Y axis: horizontal x, vertical z.
+        (pos[0] - min[0], pos[2] - min[2])
+    };
+    FUSION_ALLOWED_GRID[h as usize][v as usize]
+}
+
+/// Validate a candidate fusion reactor around `origin` (the clicked shell
+/// block).
+///
+/// The port's own formation protocol: the connected shell of the reactor's
+/// blocks is flooded from `origin`, its bounding box must be exactly 5x5x5,
+/// every boundary position must satisfy the per-face wall grid (frame,
+/// casing or ignored), the top face centre must be the only controller, and
+/// the interior must be air (`FusionReactorValidator`).
+///
+/// # Errors
+///
+/// Every rule above has its own [`FusionFormationError`].
+pub fn fusion_validate<F>(origin: [i32; 3], at: F) -> Result<FusionShape, FusionFormationError>
+where
+    F: Fn([i32; 3]) -> FusionCell,
+{
+    use std::collections::{HashSet, VecDeque};
+    if !at(origin).is_shell() {
+        return Err(FusionFormationError::NotAShell(origin));
+    }
+    let mut seen: HashSet<[i32; 3]> = HashSet::new();
+    let mut queue: VecDeque<[i32; 3]> = VecDeque::new();
+    seen.insert(origin);
+    queue.push_back(origin);
+    let (mut min, mut max) = (origin, origin);
+    while let Some(pos) = queue.pop_front() {
+        for [dx, dy, dz] in FUSION_DIRECTIONS {
+            let next = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+            if seen.contains(&next) || !at(next).is_shell() {
+                continue;
+            }
+            let mut next_min = min;
+            let mut next_max = max;
+            for axis in 0..3 {
+                next_min[axis] = min[axis].min(next[axis]);
+                next_max[axis] = max[axis].max(next[axis]);
+                let size = [
+                    next_max[0] - next_min[0] + 1,
+                    next_max[1] - next_min[1] + 1,
+                    next_max[2] - next_min[2] + 1,
+                ];
+                if next_max[axis] - next_min[axis] + 1 > FUSION_SIZE {
+                    return Err(FusionFormationError::WrongSize { size });
+                }
+            }
+            seen.insert(next);
+            queue.push_back(next);
+            min = next_min;
+            max = next_max;
+        }
+    }
+    let size = [
+        max[0] - min[0] + 1,
+        max[1] - min[1] + 1,
+        max[2] - min[2] + 1,
+    ];
+    if size != [FUSION_SIZE; 3] {
+        return Err(FusionFormationError::WrongSize { size });
+    }
+    let expected_controller = [
+        min[0] + FUSION_CONTROLLER_OFFSET[0],
+        max[1],
+        min[2] + FUSION_CONTROLLER_OFFSET[2],
+    ];
+    let mut ports = 0;
+    let mut lasers = 0;
+    for x in min[0]..=max[0] {
+        for y in min[1]..=max[1] {
+            for z in min[2]..=max[2] {
+                let pos = [x, y, z];
+                let cell = at(pos);
+                let boundary = (0..3).any(|axis| pos[axis] == min[axis] || pos[axis] == max[axis]);
+                if !boundary {
+                    if cell != FusionCell::Air {
+                        return Err(FusionFormationError::InvalidInner(pos));
+                    }
+                    continue;
+                }
+                // Upstream's controller checks run before the casing-type one,
+                // for every shell position: a missing controller at the
+                // expected spot, or any controller elsewhere, is the failure.
+                if pos == expected_controller {
+                    if cell != FusionCell::Controller {
+                        return Err(FusionFormationError::NoController);
+                    }
+                } else if cell == FusionCell::Controller {
+                    return Err(FusionFormationError::ControllerConflict(pos));
+                }
+                match fusion_wall_requirement(min, pos) {
+                    0 => {}
+                    1 => {
+                        if !cell.is_frame() {
+                            return Err(FusionFormationError::InvalidFrame(pos));
+                        }
+                    }
+                    _ => {
+                        if !cell.is_shell() {
+                            return Err(FusionFormationError::NotAShell(pos));
+                        }
+                    }
+                }
+                match cell {
+                    FusionCell::Port => ports += 1,
+                    FusionCell::Laser => lasers += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(FusionShape {
+        min,
+        max,
+        controller: expected_controller,
+        ports,
+        lasers,
+    })
+}
+
+/// What one fusion tick measured, for the readout.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FusionTick {
+    /// D-T fuel burned this tick (mB).
+    pub burned: i64,
+    /// Steam made this tick (mB).
+    pub steam: i64,
+    /// FE made by the thermocouple this tick.
+    pub energy: i64,
+}
+
+/// A formed fusion reactor's saved state (the controller's multiblock data).
+///
+/// The chemical tanks (deuterium, tritium, D-T fuel, steam) are saved values
+/// (the pin has no chemical capability), the water tank is the port block's
+/// real `horizon:fluids` tank, and the heat is upstream's plasma and casing
+/// temperatures as saved doubles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fusion {
+    /// Whether a formation scan last succeeded.
+    pub formed: bool,
+    /// The formed cuboid's corners.
+    pub min: [i32; 3],
+    pub max: [i32; 3],
+    /// The controller's position.
+    pub controller: [i32; 3],
+    /// Ports and laser focus matrices from the scan.
+    pub ports: i32,
+    pub lasers: i32,
+    /// The plasma temperature (K), upstream's `plasmaTemperature`.
+    pub plasma: f64,
+    /// The casing temperature (K), the heat capacitor's temperature.
+    pub case: f64,
+    /// The temperatures the previous tick ended at (`lastPlasmaTemperature`,
+    /// `lastCaseTemperature`).
+    pub last_plasma: f64,
+    pub last_case: f64,
+    /// Heat queued on the casing capacitor, applied once it exceeds
+    /// `FUSION_EPSILON` (`BasicHeatCapacitor.heatToHandle`).
+    pub case_pending: f64,
+    /// Whether D-T fuel is reacting.
+    pub burning: bool,
+    /// Injection rate (even, 0..=98).
+    pub rate: i32,
+    /// Deuterium, tritium and D-T fuel tanks (mB).
+    pub deuterium: i64,
+    pub tritium: i64,
+    pub fuel: i64,
+    /// Steam made (mB).
+    pub steam: i64,
+    /// Water in the reactor's tank (mB), drained from the ports.
+    pub water: i64,
+    /// Stored FE.
+    pub energy: i64,
+    /// The last tick's burned fuel.
+    pub last_burned: i64,
+    /// The last tick's measurements, for the readout.
+    pub burn_tick: i64,
+    pub steam_tick: i64,
+    pub energy_tick: i64,
+}
+
+impl Default for Fusion {
+    fn default() -> Self {
+        Self {
+            formed: false,
+            min: [0; 3],
+            max: [0; 3],
+            controller: [0; 3],
+            ports: 0,
+            lasers: 0,
+            plasma: AMBIENT_TEMPERATURE,
+            case: AMBIENT_TEMPERATURE,
+            last_plasma: AMBIENT_TEMPERATURE,
+            last_case: AMBIENT_TEMPERATURE,
+            case_pending: 0.0,
+            burning: false,
+            rate: FUSION_DEFAULT_INJECTION_RATE,
+            deuterium: 0,
+            tritium: 0,
+            fuel: 0,
+            steam: 0,
+            water: 0,
+            energy: 0,
+            last_burned: 0,
+            burn_tick: 0,
+            steam_tick: 0,
+            energy_tick: 0,
+        }
+    }
+}
+
+impl Fusion {
+    /// An unformed reactor at ambient temperature.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adopt a formed shape; contents are clamped into their capacities.
+    pub fn form(&mut self, shape: FusionShape) {
+        self.formed = true;
+        self.min = shape.min;
+        self.max = shape.max;
+        self.controller = shape.controller;
+        self.ports = shape.ports;
+        self.lasers = shape.lasers;
+        self.fuel = self.fuel.clamp(0, FUSION_FUEL_CAPACITY);
+        self.water = self.water.clamp(0, self.max_water());
+        self.steam = self.steam.clamp(0, self.max_steam());
+        self.energy = self.energy.clamp(0, FUSION_ENERGY_CAPACITY);
+    }
+
+    /// Lose the structure: the reaction stops until it forms again.
+    pub fn unform(&mut self) {
+        self.formed = false;
+        self.burning = false;
+        self.burn_tick = 0;
+        self.steam_tick = 0;
+        self.energy_tick = 0;
+    }
+
+    /// The formed size along each axis, or zero when unformed.
+    #[must_use]
+    pub fn size(&self) -> [i32; 3] {
+        if !self.formed {
+            return [0; 3];
+        }
+        [
+            self.max[0] - self.min[0] + 1,
+            self.max[1] - self.min[1] + 1,
+            self.max[2] - self.min[2] + 1,
+        ]
+    }
+
+    /// The reactor's water capacity: `injectionRate x waterPerInjection`.
+    #[must_use]
+    pub fn max_water(&self) -> i64 {
+        i64::from(self.rate) * FUSION_WATER_PER_INJECTION
+    }
+
+    /// The steam tank's capacity: `injectionRate x steamPerInjection`.
+    #[must_use]
+    pub fn max_steam(&self) -> i64 {
+        i64::from(self.rate) * FUSION_STEAM_PER_INJECTION
+    }
+
+    /// Set the injection rate, clamped even into `0..=MAX_INJECTION`
+    /// (`setInjectionRate` through the packet's clamp), and re-clamp the tanks
+    /// it sizes. Answers the rate now set.
+    pub fn set_rate(&mut self, rate: i32) -> i32 {
+        let clamped = rate.clamp(0, FUSION_MAX_INJECTION);
+        self.rate = clamped - clamped.rem_euclid(2);
+        self.water = self.water.clamp(0, self.max_water());
+        self.steam = self.steam.clamp(0, self.max_steam());
+        self.rate
+    }
+
+    /// `addTemperatureFromEnergyInput`: the laser focus matrix's energy heats
+    /// the plasma by `energy / 100`, tenfold while the reaction is not running.
+    pub fn add_laser_energy(&mut self, energy: i64) {
+        let factor = if self.burning { 1.0 } else { 10.0 };
+        self.plasma += energy as f64 / FUSION_PLASMA_HEAT_CAPACITY * factor;
+    }
+
+    /// The hohlraum's effect (`vaporiseHohlraum`): only above the burn
+    /// temperature, insert D-T fuel and start the reaction. Answers whether it
+    /// ignited.
+    pub fn ignite(&mut self, amount: i64) -> bool {
+        if self.plasma < FUSION_BURN_TEMPERATURE {
+            return false;
+        }
+        self.fuel = (self.fuel + amount).clamp(0, FUSION_FUEL_CAPACITY);
+        self.burning = true;
+        true
+    }
+
+    /// Add water to the reactor's tank, clamped to its capacity. Answers the
+    /// amount now stored.
+    pub fn add_water(&mut self, amount: i64) -> i64 {
+        self.water = (self.water + amount).clamp(0, self.max_water());
+        self.water
+    }
+
+    /// One server tick: upstream's `FusionReactorMultiblockData.tick` order.
+    pub fn tick(&mut self, ambient: f64) -> FusionTick {
+        if !self.formed {
+            self.burn_tick = 0;
+            self.steam_tick = 0;
+            self.energy_tick = 0;
+            return FusionTick::default();
+        }
+        let mut fuel_burned = 0;
+        if self.plasma >= FUSION_BURN_TEMPERATURE {
+            if self.burning {
+                self.inject_fuel();
+                fuel_burned = self.burn_fuel();
+                if fuel_burned == 0 {
+                    self.burning = false;
+                }
+            }
+        } else {
+            self.burning = false;
+        }
+        self.last_burned = fuel_burned;
+        let (steam, energy) = self.transfer_heat(ambient);
+        self.last_plasma = self.plasma;
+        self.last_case = self.case;
+        self.burn_tick = fuel_burned;
+        self.steam_tick = steam;
+        self.energy_tick = energy;
+        FusionTick {
+            burned: fuel_burned,
+            steam,
+            energy,
+        }
+    }
+
+    /// `injectFuel`: turn deuterium and tritium into D-T fuel, an even amount
+    /// bounded by the fuel tank's room, the tanks and the injection rate.
+    fn inject_fuel(&mut self) {
+        let needed = FUSION_FUEL_CAPACITY - self.fuel;
+        let available = 2 * self.deuterium.min(self.tritium);
+        let mut to_inject = needed.min(available).min(i64::from(self.rate));
+        to_inject -= to_inject.rem_euclid(2);
+        let injecting = to_inject / 2;
+        self.deuterium -= injecting;
+        self.tritium -= injecting;
+        self.fuel += to_inject;
+    }
+
+    /// `burnFuel`: burn as much fuel as the plasma last read above the burn
+    /// temperature, and feed the plasma `energyPerFusionFuel` a mB.
+    fn burn_fuel(&mut self) -> i64 {
+        let burned = ((self.last_plasma - FUSION_BURN_TEMPERATURE) * FUSION_BURN_RATIO)
+            .clamp(0.0, self.fuel as f64) as i64;
+        self.fuel -= burned;
+        self.plasma += FUSION_ENERGY_PER_FUEL * burned as f64 / FUSION_PLASMA_HEAT_CAPACITY;
+        burned
+    }
+
+    /// `transferHeat`: plasma to casing, casing to water (steam), casing to
+    /// air (the thermocouple's FE). The ports' heat handlers are not carried
+    /// (no heat capability), so upstream's environment loss through them is 0.
+    fn transfer_heat(&mut self, ambient: f64) -> (i64, i64) {
+        let last_plasma = self.last_plasma;
+        let last_case = self.last_case;
+        let mut queued = 0.0;
+        let plasma_case = FUSION_PLASMA_CASE_CONDUCTIVITY * (last_plasma - last_case);
+        if plasma_case.abs() > FUSION_EPSILON {
+            self.plasma -= plasma_case / FUSION_PLASMA_HEAT_CAPACITY;
+            queued += plasma_case;
+        }
+        let mut steam = 0;
+        let case_water = FUSION_WATER_HEATING_RATIO * (last_case - ambient);
+        if case_water.abs() > FUSION_EPSILON {
+            let mut vaporize = (FUSION_STEAM_ENERGY_EFFICIENCY * case_water
+                / FUSION_WATER_THERMAL_ENTHALPY) as i64;
+            vaporize = vaporize.min(self.water).min(self.max_steam() - self.steam);
+            if vaporize > 0 {
+                self.water -= vaporize;
+                self.steam += vaporize;
+                steam = vaporize;
+                queued -= vaporize as f64 * FUSION_WATER_THERMAL_ENTHALPY
+                    / FUSION_STEAM_ENERGY_EFFICIENCY;
+            }
+        }
+        let case_air = FUSION_CASING_THERMAL_CONDUCTIVITY * (last_case - ambient);
+        let mut energy = 0;
+        if case_air.abs() > FUSION_EPSILON {
+            queued -= case_air;
+            let made = (case_air * FUSION_THERMOCOUPLE_EFFICIENCY) as i64;
+            if made > 0 {
+                energy = made.min(FUSION_ENERGY_CAPACITY - self.energy).max(0);
+                self.energy += energy;
+            }
+        }
+        // BasicHeatCapacitor.update: the queued heat is applied only once it
+        // exceeds the epsilon, otherwise it carries to the next tick.
+        self.case_pending += queued;
+        if self.case_pending != 0.0 && self.case_pending.abs() > FUSION_EPSILON {
+            self.case += self.case_pending;
+            self.case_pending = 0.0;
+        }
+        (steam, energy)
+    }
+}
+
+#[cfg(test)]
+mod turbine_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A cell map for the validator tests: every boundary position of
+    /// `min..=max` is casing unless a test overrides it; unlisted positions
+    /// read as air.
+    fn turbine(
+        min: [i32; 3],
+        max: [i32; 3],
+        cells: &[([i32; 3], TurbineCell)],
+    ) -> impl Fn([i32; 3]) -> TurbineCell + use<> {
+        let mut map: HashMap<[i32; 3], TurbineCell> = HashMap::new();
+        for x in min[0]..=max[0] {
+            for y in min[1]..=max[1] {
+                for z in min[2]..=max[2] {
+                    let pos = [x, y, z];
+                    if turbine_is_boundary(min, max, pos) {
+                        map.insert(pos, TurbineCell::Casing);
+                    }
+                }
+            }
+        }
+        for (pos, cell) in cells {
+            map.insert(*pos, *cell);
+        }
+        move |pos| map.get(&pos).copied().unwrap_or(TurbineCell::Air)
+    }
+
+    /// The minimal valid turbine: a 5x5x5 shell from [0,0,0] to [4,4,4], the
+    /// rotational complex at the centre [2,2,2], one rotor under it, one coil
+    /// over it and a vent on a wall at the complex's height, plus the test's
+    /// extra cells (a condenser, a misplaced machine block).
+    fn minimal_with(extra: &[([i32; 3], TurbineCell)]) -> impl Fn([i32; 3]) -> TurbineCell + use<> {
+        let mut cells = vec![
+            ([2, 2, 2], TurbineCell::Complex),
+            ([2, 1, 2], TurbineCell::Rotor { blades: 2 }),
+            ([2, 3, 2], TurbineCell::Coil),
+            ([0, 2, 2], TurbineCell::Vent),
+        ];
+        cells.extend_from_slice(extra);
+        turbine([0, 0, 0], [4, 4, 4], &cells)
+    }
+
+    /// The minimal valid turbine with no extra cells.
+    fn minimal() -> impl Fn([i32; 3]) -> TurbineCell {
+        minimal_with(&[])
+    }
+
+    #[test]
+    fn a_valid_minimal_turbine_forms_with_its_shape_and_parts() {
+        let shape = turbine_validate([0, 0, 0], minimal()).expect("the minimal turbine forms");
+        assert_eq!(shape.min, [0, 0, 0]);
+        assert_eq!(shape.max, [4, 4, 4]);
+        assert_eq!(shape.size(), [5, 5, 5]);
+        assert_eq!(shape.complex, [2, 2, 2]);
+        assert_eq!(shape.blades, 2, "one rotor houses two blades");
+        assert_eq!(shape.coils, 1);
+        assert_eq!(shape.vents, 1);
+        assert_eq!(shape.lower_volume, 25, "5 x 5 x one rotor high");
+        assert_eq!(shape.dispersers(), 8, "(5-2) x (5-2) - 1");
+        assert_eq!(shape.volume(), 98, "the shell, frame and walls alike");
+    }
+
+    #[test]
+    fn a_saturating_condenser_is_counted_in_the_scan() {
+        let cells = minimal_with(&[([1, 3, 1], TurbineCell::Condenser)]);
+        let shape = turbine_validate([0, 0, 0], cells)
+            .expect("a condenser above the rotational complex forms");
+        assert_eq!(shape.condensers, 1);
+        assert_eq!(shape.vents, 1, "the shell is unchanged");
+    }
+
+    #[test]
+    fn a_condenser_below_the_complex_is_refused() {
+        let cells = minimal_with(&[([1, 1, 1], TurbineCell::Condenser)]);
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::CondenserBelowComplex([1, 1, 1]))
+        );
+        let reason = TurbineFormationError::CondenserBelowComplex([1, 1, 1]).reason();
+        assert!(
+            reason.contains("Saturating Condensers must be above Pressure Disperser layer"),
+            "the refusal is the jar's wording"
+        );
+    }
+
+    #[test]
+    fn an_even_width_or_length_fails() {
+        let cells = turbine([0, 0, 0], [5, 4, 4], &[]);
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::EvenLength)
+        );
+    }
+
+    #[test]
+    fn a_missing_rotational_complex_fails() {
+        let cells = turbine([0, 0, 0], [4, 4, 4], &[]);
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::MissingComplex)
+        );
+    }
+
+    #[test]
+    fn a_rotor_off_the_centre_fails() {
+        let cells = turbine(
+            [0, 0, 0],
+            [4, 4, 4],
+            &[
+                ([2, 2, 2], TurbineCell::Complex),
+                ([3, 1, 2], TurbineCell::Rotor { blades: 2 }),
+                ([2, 3, 2], TurbineCell::Coil),
+                ([0, 2, 2], TurbineCell::Vent),
+            ],
+        );
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::BadRotor([3, 1, 2]))
+        );
+    }
+
+    #[test]
+    fn a_vent_below_the_complex_fails() {
+        let cells = turbine(
+            [0, 0, 0],
+            [4, 4, 4],
+            &[
+                ([2, 2, 2], TurbineCell::Complex),
+                ([2, 1, 2], TurbineCell::Rotor { blades: 2 }),
+                ([2, 3, 2], TurbineCell::Coil),
+                ([0, 1, 2], TurbineCell::Vent),
+            ],
+        );
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::VentBelowComplex([0, 1, 2]))
+        );
+    }
+
+    #[test]
+    fn a_missing_vent_fails() {
+        let cells = turbine(
+            [0, 0, 0],
+            [4, 4, 4],
+            &[
+                ([2, 2, 2], TurbineCell::Complex),
+                ([2, 1, 2], TurbineCell::Rotor { blades: 2 }),
+                ([2, 3, 2], TurbineCell::Coil),
+            ],
+        );
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::MissingVents)
+        );
+    }
+
+    #[test]
+    fn a_missing_coil_fails() {
+        let cells = turbine(
+            [0, 0, 0],
+            [4, 4, 4],
+            &[
+                ([2, 2, 2], TurbineCell::Complex),
+                ([2, 1, 2], TurbineCell::Rotor { blades: 2 }),
+                ([0, 2, 2], TurbineCell::Vent),
+            ],
+        );
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::MissingCoils)
+        );
+    }
+
+    #[test]
+    fn a_gap_in_the_rotor_stack_fails() {
+        let cells = turbine(
+            [0, 0, 0],
+            [4, 8, 4],
+            &[
+                ([2, 5, 2], TurbineCell::Complex),
+                ([2, 4, 2], TurbineCell::Rotor { blades: 2 }),
+                ([2, 2, 2], TurbineCell::Rotor { blades: 2 }),
+                ([2, 6, 2], TurbineCell::Coil),
+                ([0, 5, 2], TurbineCell::Vent),
+            ],
+        );
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::RotorsNotContiguous([2, 3, 2]))
+        );
+    }
+
+    #[test]
+    fn a_turbine_without_blades_fails() {
+        let cells = turbine(
+            [0, 0, 0],
+            [4, 4, 4],
+            &[
+                ([2, 1, 2], TurbineCell::Complex),
+                ([2, 2, 2], TurbineCell::Coil),
+                ([0, 2, 2], TurbineCell::Vent),
+            ],
+        );
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::NoBlades)
+        );
+    }
+
+    #[test]
+    fn the_rotor_stack_sums_the_housed_blades() {
+        let cells = turbine(
+            [0, 0, 0],
+            [4, 5, 4],
+            &[
+                ([2, 3, 2], TurbineCell::Complex),
+                ([2, 2, 2], TurbineCell::Rotor { blades: 2 }),
+                ([2, 1, 2], TurbineCell::Rotor { blades: 1 }),
+                ([2, 4, 2], TurbineCell::Coil),
+                ([0, 3, 2], TurbineCell::Vent),
+            ],
+        );
+        let shape = turbine_validate([0, 0, 0], cells).expect("two housed rotors form");
+        assert_eq!(shape.blades, 3, "2 blades on one rotor + 1 on the other");
+    }
+
+    #[test]
+    fn a_rotor_housing_no_blades_counts_as_none() {
+        let cells = turbine(
+            [0, 0, 0],
+            [4, 4, 4],
+            &[
+                ([2, 2, 2], TurbineCell::Complex),
+                ([2, 1, 2], TurbineCell::Rotor { blades: 0 }),
+                ([2, 3, 2], TurbineCell::Coil),
+                ([0, 2, 2], TurbineCell::Vent),
+            ],
+        );
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::NoBlades),
+            "a rotor without blades is the jar's no-blades refusal"
+        );
+    }
+
+    #[test]
+    fn installing_a_blade_stops_at_the_rotor_cap() {
+        assert_eq!(blade_install(0), Some(1), "an empty rotor takes one");
+        assert_eq!(
+            blade_install(1),
+            Some(2),
+            "a one-blade rotor takes the second"
+        );
+        assert_eq!(blade_install(2), None, "a rotor houses two blades");
+        assert_eq!(
+            blade_install(7),
+            None,
+            "a saved count past the cap takes none"
+        );
+    }
+
+    #[test]
+    fn a_sneak_click_takes_one_blade_back_into_the_hand() {
+        assert_eq!(
+            blade_use(2, RotorClick::Sneak, BladeHeld::Empty),
+            BladeChange::Remove(1),
+            "a bladed rotor gives one back to an empty hand"
+        );
+        assert_eq!(
+            blade_use(2, RotorClick::Sneak, BladeHeld::Blade),
+            BladeChange::Remove(1),
+            "a blade stack in the hand takes one back too"
+        );
+        assert_eq!(
+            blade_use(1, RotorClick::Sneak, BladeHeld::Empty),
+            BladeChange::Remove(0),
+            "the last blade comes off"
+        );
+        assert_eq!(
+            blade_use(0, RotorClick::Sneak, BladeHeld::Empty),
+            BladeChange::None,
+            "an empty rotor has nothing to take"
+        );
+        assert_eq!(
+            blade_use(2, RotorClick::Sneak, BladeHeld::Other),
+            BladeChange::None,
+            "another item in the hand is not the take-back branch"
+        );
+        assert_eq!(
+            blade_use(9, RotorClick::Sneak, BladeHeld::Empty),
+            BladeChange::Remove(1),
+            "a corrupt saved count clamps to the cap before one comes off"
+        );
+    }
+
+    #[test]
+    fn a_plain_click_installs_a_blade_up_to_the_cap() {
+        assert_eq!(
+            blade_use(0, RotorClick::Use, BladeHeld::Blade),
+            BladeChange::Install(1)
+        );
+        assert_eq!(
+            blade_use(1, RotorClick::Use, BladeHeld::Blade),
+            BladeChange::Install(2)
+        );
+        assert_eq!(
+            blade_use(2, RotorClick::Use, BladeHeld::Blade),
+            BladeChange::None,
+            "the cap refuses the third"
+        );
+        assert_eq!(
+            blade_use(0, RotorClick::Use, BladeHeld::Empty),
+            BladeChange::None
+        );
+        assert_eq!(
+            blade_use(0, RotorClick::Use, BladeHeld::Other),
+            BladeChange::None
+        );
+    }
+
+    #[test]
+    fn a_broken_rotor_gives_back_every_housed_blade() {
+        assert_eq!(blade_drops(0), 0);
+        assert_eq!(blade_drops(1), 1);
+        assert_eq!(blade_drops(2), 2);
+        assert_eq!(blade_drops(9), 2, "a corrupt saved count drops the cap");
+    }
+
+    #[test]
+    fn a_turbine_too_narrow_for_its_rotor_span_fails() {
+        let cells = turbine(
+            [0, 0, 0],
+            [4, 10, 4],
+            &[
+                ([2, 8, 2], TurbineCell::Complex),
+                ([2, 9, 2], TurbineCell::Coil),
+                ([0, 8, 2], TurbineCell::Vent),
+            ],
+        );
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::TooNarrow)
+        );
+    }
+
+    #[test]
+    fn a_disconnected_coil_fails() {
+        // Two coils, only the one over the complex connected to it.
+        let cells = turbine(
+            [0, 0, 0],
+            [4, 4, 4],
+            &[
+                ([2, 2, 2], TurbineCell::Complex),
+                ([2, 1, 2], TurbineCell::Rotor { blades: 2 }),
+                ([2, 3, 2], TurbineCell::Coil),
+                ([1, 1, 1], TurbineCell::Coil),
+                ([0, 2, 2], TurbineCell::Vent),
+            ],
+        );
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::MalformedCoils)
+        );
+    }
+
+    #[test]
+    fn a_foreign_inner_block_fails() {
+        let cells = turbine(
+            [0, 0, 0],
+            [4, 4, 4],
+            &[
+                ([2, 2, 2], TurbineCell::Complex),
+                ([2, 1, 2], TurbineCell::Rotor { blades: 2 }),
+                ([2, 3, 2], TurbineCell::Coil),
+                ([0, 2, 2], TurbineCell::Vent),
+                ([1, 1, 1], TurbineCell::Foreign),
+            ],
+        );
+        assert_eq!(
+            turbine_validate([0, 0, 0], cells),
+            Err(TurbineFormationError::InvalidInner([1, 1, 1]))
+        );
+    }
+
+    /// The minimal formed turbine, for the tick tests.
+    fn formed_with(condensers: i32) -> Turbine {
+        let mut turbine = Turbine::new();
+        turbine.form(TurbineShape {
+            min: [0, 0, 0],
+            max: [4, 4, 4],
+            complex: [2, 2, 2],
+            blades: 2,
+            coils: 1,
+            vents: 1,
+            condensers,
+            lower_volume: 25,
+        });
+        turbine
+    }
+
+    /// The minimal formed turbine with no saturating condenser.
+    fn formed() -> Turbine {
+        formed_with(0)
+    }
+
+    #[test]
+    fn the_capacities_and_maxima_follow_the_jar_formulas() {
+        assert_eq!(Turbine::new().dispersers(), 0, "nothing is formed yet");
+        let turbine = formed();
+        assert_eq!(turbine.steam_capacity(), 25 * 64_000);
+        assert_eq!(turbine.energy_capacity(), 98 * 16_000_000);
+        assert_eq!(turbine.dispersers(), 8);
+        assert_eq!(turbine.max_flow_rate(), 32_000.0, "capped by one vent");
+        // (10 / 28) x min(2 blades, 1 coil x 4) = 5/7; x 32,000 = 22,857.14.
+        assert_eq!(turbine.max_production(), 22_857);
+    }
+
+    #[test]
+    fn a_full_steam_tank_makes_the_exact_jar_energy() {
+        let mut turbine = formed();
+        turbine.set_steam(1_600_000);
+        let tick = turbine.tick();
+        assert_eq!(tick.flow, 32_000, "the vent-capped rate at full steam");
+        assert_eq!(tick.production, 22_857, "trunc(5/7 x 32,000)");
+        assert_eq!(turbine.steam, 1_568_000);
+        assert_eq!(turbine.energy, 22_857);
+    }
+
+    #[test]
+    fn half_steam_makes_half_the_rate() {
+        let mut turbine = formed();
+        turbine.set_steam(800_000);
+        let tick = turbine.tick();
+        assert_eq!(tick.flow, 16_000, "the proportion halves the rate");
+        assert_eq!(tick.production, 11_428, "trunc(5/7 x 16,000)");
+    }
+
+    #[test]
+    fn no_steam_makes_nothing() {
+        let mut turbine = formed();
+        let tick = turbine.tick();
+        assert_eq!(tick.flow, 0);
+        assert_eq!(tick.production, 0);
+        assert_eq!(turbine.energy, 0);
+    }
+
+    #[test]
+    fn a_full_energy_buffer_stops_the_turbine() {
+        let mut turbine = formed();
+        turbine.energy = turbine.energy_capacity();
+        turbine.set_steam(1_000_000);
+        let tick = turbine.tick();
+        assert_eq!(tick.flow, 0, "no room for the FE, so no steam is spent");
+        assert_eq!(turbine.steam, 1_000_000);
+    }
+
+    #[test]
+    fn steam_is_clamped_to_its_capacity() {
+        let mut turbine = formed();
+        assert_eq!(turbine.set_steam(i64::MAX), 1_600_000);
+        assert_eq!(turbine.steam, 1_600_000);
+    }
+
+    #[test]
+    fn only_steam_fills_the_turbine_steam_tank() {
+        assert!(is_steam(STEAM_FLUID));
+        assert_eq!(steam_in(STEAM_FLUID, 500_000, 1_600_000), 500_000);
+        assert_eq!(steam_in(STEAM_FLUID, 1_700_000, 1_600_000), 1_600_000);
+        assert_eq!(steam_in("minecraft:water", 500_000, 1_600_000), 0);
+        assert_eq!(steam_in(STEAM_FLUID, -4, 1_600_000), 0);
+    }
+
+    #[test]
+    fn the_vent_tank_holds_the_condensers_water() {
+        let mut dry = formed();
+        assert_eq!(dry.vent_capacity(), 0, "no condenser, no vent tank");
+        dry.set_steam(1_600_000);
+        let tick = dry.tick();
+        assert_eq!(tick.water, 0, "without a condenser no water is returned");
+        assert_eq!(dry.water, 0);
+
+        let mut wet = formed_with(1);
+        assert_eq!(wet.vent_capacity(), 64_000, "condensers x condenserRate");
+        wet.set_steam(1_600_000);
+        let first = wet.tick();
+        assert_eq!(
+            first.water, first.flow,
+            "the water is the flow, one condenser being far above it"
+        );
+        for _ in 0..10 {
+            wet.tick();
+        }
+        assert_eq!(wet.water, 64_000, "the vent tank fills to its capacity");
+        let last = wet.tick();
+        assert_eq!(last.water, 0, "a full vent tank accepts nothing");
+        assert_eq!(wet.water, 64_000);
+    }
+
+    #[test]
+    fn the_vent_tank_moves_into_a_vents_room() {
+        let mut turbine = formed_with(1);
+        turbine.water = 10_000;
+        assert_eq!(turbine.vent_out(64_000), 10_000, "the whole tank fits");
+        assert_eq!(turbine.water, 0);
+        turbine.water = 5_000;
+        assert_eq!(turbine.vent_out(2_000), 2_000, "clamped to the room");
+        assert_eq!(turbine.water, 3_000);
+        assert_eq!(turbine.vent_out(0), 0, "no room, nothing moves");
+        assert_eq!(turbine.water, 3_000);
+        assert_eq!(turbine.vent_out(-5), 0, "a negative room is no room");
+        assert_eq!(turbine.water, 3_000);
+        assert_eq!(turbine.vent_out(64_000), 3_000);
+        assert_eq!(turbine.water, 0, "an empty tank moves nothing more");
+        assert_eq!(turbine.vent_out(64_000), 0);
+    }
+}
+
+#[cfg(test)]
+mod fusion_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A cell map for the validator tests: every boundary position of the
+    /// fixed 5x5x5 box is a frame with the controller at the top face centre
+    /// unless a test overrides it; unlisted positions read as air.
+    fn fusion(cells: &[([i32; 3], FusionCell)]) -> impl Fn([i32; 3]) -> FusionCell {
+        let mut map: HashMap<[i32; 3], FusionCell> = HashMap::new();
+        for x in 0..=4 {
+            for y in 0..=4 {
+                for z in 0..=4 {
+                    if [x, y, z].iter().any(|&c| c == 0 || c == 4) {
+                        map.insert([x, y, z], FusionCell::Frame);
+                    }
+                }
+            }
+        }
+        map.insert([2, 4, 2], FusionCell::Controller);
+        for (pos, cell) in cells {
+            map.insert(*pos, *cell);
+        }
+        move |pos| map.get(&pos).copied().unwrap_or(FusionCell::Air)
+    }
+
+    #[test]
+    fn the_minimal_fusion_reactor_forms() {
+        let shape = fusion_validate([0, 0, 0], fusion(&[]))
+            .expect("the frame shell with its controller forms");
+        assert_eq!(shape.size(), [5, 5, 5]);
+        assert_eq!(shape.controller, [2, 4, 2], "the top face centre");
+        assert_eq!(shape.ports, 0);
+        assert_eq!(shape.lasers, 0);
+        assert_eq!(shape.volume(), 98, "the shell, frame and walls alike");
+    }
+
+    #[test]
+    fn a_missing_controller_is_refused() {
+        let cells = fusion(&[([2, 4, 2], FusionCell::Frame)]);
+        assert_eq!(
+            fusion_validate([0, 0, 0], cells),
+            Err(FusionFormationError::NoController)
+        );
+    }
+
+    #[test]
+    fn a_second_controller_is_a_conflict() {
+        let cells = fusion(&[([2, 0, 2], FusionCell::Controller)]);
+        assert_eq!(
+            fusion_validate([0, 0, 0], cells),
+            Err(FusionFormationError::ControllerConflict([2, 0, 2]))
+        );
+    }
+
+    #[test]
+    fn a_frame_position_must_be_frame() {
+        // The top face centre of the north wall is a FRAME cell of the grid.
+        let cells = fusion(&[([2, 4, 0], FusionCell::Port)]);
+        assert_eq!(
+            fusion_validate([0, 0, 0], cells),
+            Err(FusionFormationError::InvalidFrame([2, 4, 0]))
+        );
+    }
+
+    #[test]
+    fn a_non_shell_wall_is_refused() {
+        // The wall centre of the bottom face requires OTHER.
+        let cells = fusion(&[([2, 0, 2], FusionCell::Foreign)]);
+        assert_eq!(
+            fusion_validate([0, 0, 0], cells),
+            Err(FusionFormationError::NotAShell([2, 0, 2]))
+        );
+    }
+
+    #[test]
+    fn a_structure_that_is_not_five_cubed_is_refused() {
+        // One frame block attached to the shell makes the connected box
+        // 5 x 5 x 6.
+        let cells = fusion(&[([0, 0, -1], FusionCell::Frame)]);
+        assert!(matches!(
+            fusion_validate([0, 0, 0], cells),
+            Err(FusionFormationError::WrongSize { .. })
+        ));
+    }
+
+    #[test]
+    fn an_occupied_interior_is_refused() {
+        let cells = fusion(&[([2, 2, 2], FusionCell::Foreign)]);
+        assert_eq!(
+            fusion_validate([0, 0, 0], cells),
+            Err(FusionFormationError::InvalidInner([2, 2, 2]))
+        );
+    }
+
+    #[test]
+    fn the_ignored_corners_may_be_air() {
+        let cells = fusion(&[([0, 0, 0], FusionCell::Air), ([4, 4, 0], FusionCell::Air)]);
+        let shape = fusion_validate([2, 0, 0], cells).expect("IGNORED corners are optional");
+        assert_eq!(shape.size(), [5, 5, 5]);
+    }
+
+    #[test]
+    fn the_ports_and_lasers_are_counted() {
+        let cells = fusion(&[
+            ([0, 2, 2], FusionCell::Port),
+            ([4, 2, 2], FusionCell::Port),
+            ([2, 2, 0], FusionCell::Laser),
+        ]);
+        let shape = fusion_validate([0, 2, 2], cells).expect("ports and lasers are wall blocks");
+        assert_eq!(shape.ports, 2);
+        assert_eq!(shape.lasers, 1);
+        assert_eq!(shape.controller, [2, 4, 2]);
+    }
+
+    /// The minimal formed reactor, for the tick tests.
+    fn formed() -> Fusion {
+        let shape = fusion_validate([0, 0, 0], fusion(&[])).expect("forms");
+        let mut fusion = Fusion::new();
+        fusion.form(shape);
+        fusion
+    }
+
+    #[test]
+    fn the_reactor_starts_at_ambient_with_nothing_stored() {
+        let fusion = formed();
+        assert_eq!(fusion.plasma, 300.0);
+        assert_eq!(fusion.case, 300.0);
+        assert!(!fusion.burning);
+        assert_eq!(fusion.energy, 0);
+        assert_eq!(fusion.rate, 2, "injectionRate's default");
+        assert_eq!(fusion.max_water(), 2_000_000, "rate x 1,000,000");
+        assert_eq!(fusion.max_steam(), 200_000_000, "rate x 100,000,000");
+    }
+
+    #[test]
+    fn laser_energy_heats_a_cold_plasma_tenfold() {
+        let mut fusion = formed();
+        fusion.add_laser_energy(1_000);
+        assert_eq!(
+            fusion.plasma,
+            300.0 + 100.0,
+            "energy/100 x 10 while not burning"
+        );
+        fusion.burning = true;
+        fusion.add_laser_energy(1_000);
+        assert_eq!(
+            fusion.plasma,
+            300.0 + 100.0 + 10.0,
+            "energy/100 while burning"
+        );
+    }
+
+    #[test]
+    fn igniting_needs_a_plasma_at_the_burn_temperature() {
+        let mut fusion = formed();
+        assert!(!fusion.ignite(100), "300 K cannot ignite");
+        assert_eq!(fusion.fuel, 0);
+        assert!(!fusion.burning);
+        fusion.plasma = FUSION_BURN_TEMPERATURE;
+        assert!(fusion.ignite(100));
+        assert_eq!(fusion.fuel, 100);
+        assert!(fusion.burning);
+    }
+
+    #[test]
+    fn injection_turns_deuterium_and_tritium_into_fuel_evenly() {
+        let mut fusion = formed();
+        fusion.deuterium = 10;
+        fusion.tritium = 10;
+        fusion.rate = 4;
+        fusion.burning = true;
+        fusion.plasma = FUSION_BURN_TEMPERATURE;
+        fusion.last_plasma = 300.0;
+        fusion.tick(300.0);
+        assert_eq!(fusion.deuterium, 8, "2 mB injected");
+        assert_eq!(fusion.tritium, 8);
+        assert_eq!(fusion.fuel, 4);
+        assert!(!fusion.burning, "nothing was burned, so the reaction stops");
+    }
+
+    #[test]
+    fn the_burn_is_clamped_by_the_plasma_and_the_fuel() {
+        let mut fusion = formed();
+        fusion.fuel = 1_000;
+        fusion.last_plasma = FUSION_BURN_TEMPERATURE + 100.0;
+        assert_eq!(fusion.burn_fuel(), 100);
+        assert_eq!(fusion.fuel, 900);
+        assert_eq!(
+            fusion.plasma,
+            300.0 + FUSION_ENERGY_PER_FUEL * 100.0 / FUSION_PLASMA_HEAT_CAPACITY
+        );
+        fusion.last_plasma = FUSION_BURN_TEMPERATURE;
+        assert_eq!(
+            fusion.burn_fuel(),
+            0,
+            "no plasma above the burn temperature"
+        );
+    }
+
+    #[test]
+    fn the_thermocouple_makes_the_jar_share_of_the_case_air_heat() {
+        let mut fusion = formed();
+        fusion.plasma = 1_300.0;
+        fusion.case = 1_300.0;
+        fusion.last_plasma = 1_300.0;
+        fusion.last_case = 1_300.0;
+        let (steam, energy) = fusion.transfer_heat(300.0);
+        assert_eq!(steam, 0, "no water, no steam");
+        // case_air = 0.1 x (1,300 - 300) = 100 J; FE = trunc(100 x 0.05) = 5.
+        assert_eq!(energy, 5);
+        assert_eq!(fusion.energy, 5);
+        assert!(
+            (fusion.case - 1_200.0).abs() < 1e-9,
+            "the case lost its air heat"
+        );
+    }
+
+    #[test]
+    fn water_boils_into_steam_and_removes_the_case_heat() {
+        let mut fusion = formed();
+        fusion.plasma = 1_300.0;
+        fusion.case = 1_300.0;
+        fusion.last_plasma = 1_300.0;
+        fusion.last_case = 1_300.0;
+        fusion.water = 1_000;
+        let (steam, _energy) = fusion.transfer_heat(300.0);
+        // 0.2 x (0.3 x 1,000) / 10 = 6 mB.
+        assert_eq!(steam, 6);
+        assert_eq!(fusion.water, 994);
+        assert_eq!(fusion.steam, 6);
+        assert!(
+            (fusion.case - 900.0).abs() < 1e-9,
+            "the case lost the water's 300 J on top of the 100 J air: {}",
+            fusion.case
+        );
+    }
+
+    #[test]
+    fn a_cold_reactor_makes_nothing() {
+        let mut fusion = formed();
+        fusion.water = 1_000;
+        let tick = fusion.tick(300.0);
+        assert_eq!(tick, FusionTick::default());
+        assert_eq!(fusion.energy, 0);
+        assert_eq!(fusion.steam, 0);
+        assert!(!fusion.burning);
+    }
+
+    #[test]
+    fn the_injection_rate_is_even_and_within_the_jar_limits() {
+        let mut fusion = formed();
+        assert_eq!(fusion.set_rate(99), 98);
+        assert_eq!(fusion.set_rate(3), 2);
+        assert_eq!(fusion.set_rate(-5), 0);
+        assert_eq!(fusion.rate, 0);
+        assert_eq!(fusion.max_water(), 0, "rate x waterPerInjection");
     }
 }

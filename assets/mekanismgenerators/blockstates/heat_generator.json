@@ -5,7 +5,7 @@
       "x": 90
     },
     "facing=down,open=false,active=true": {
-      "model": "mekanismgenerators:block/heat_generator",
+      "model": "mekanismgenerators:block/heat_generator_active",
       "x": 90
     },
     "facing=down,open=true,active=false": {
@@ -13,7 +13,7 @@
       "x": 90
     },
     "facing=down,open=true,active=true": {
-      "model": "mekanismgenerators:block/heat_generator",
+      "model": "mekanismgenerators:block/heat_generator_active",
       "x": 90
     },
     "facing=east,open=false,active=false": {
@@ -21,7 +21,7 @@
       "y": 90
     },
     "facing=east,open=false,active=true": {
-      "model": "mekanismgenerators:block/heat_generator",
+      "model": "mekanismgenerators:block/heat_generator_active",
       "y": 90
     },
     "facing=east,open=true,active=false": {
@@ -29,27 +29,27 @@
       "y": 90
     },
     "facing=east,open=true,active=true": {
-      "model": "mekanismgenerators:block/heat_generator",
+      "model": "mekanismgenerators:block/heat_generator_active",
       "y": 90
     },
     "facing=north,open=false,active=false": {
       "model": "mekanismgenerators:block/heat_generator"
     },
     "facing=north,open=false,active=true": {
-      "model": "mekanismgenerators:block/heat_generator"
+      "model": "mekanismgenerators:block/heat_generator_active"
     },
     "facing=north,open=true,active=false": {
       "model": "mekanismgenerators:block/heat_generator"
     },
     "facing=north,open=true,active=true": {
-      "model": "mekanismgenerators:block/heat_generator"
+      "model": "mekanismgenerators:block/heat_generator_active"
     },
     "facing=south,open=false,active=false": {
       "model": "mekanismgenerators:block/heat_generator",
       "y": 180
     },
     "facing=south,open=false,active=true": {
-      "model": "mekanismgenerators:block/heat_generator",
+      "model": "mekanismgenerators:block/heat_generator_active",
       "y": 180
     },
     "facing=south,open=true,active=false": {
@@ -57,7 +57,7 @@
       "y": 180
     },
     "facing=south,open=true,active=true": {
-      "model": "mekanismgenerators:block/heat_generator",
+      "model": "mekanismgenerators:block/heat_generator_active",
       "y": 180
     },
     "facing=up,open=false,active=false": {
@@ -65,7 +65,7 @@
       "x": -90
     },
     "facing=up,open=false,active=true": {
-      "model": "mekanismgenerators:block/heat_generator",
+      "model": "mekanismgenerators:block/heat_generator_active",
       "x": -90
     },
     "facing=up,open=true,active=false": {
@@ -73,7 +73,7 @@
       "x": -90
     },
     "facing=up,open=true,active=true": {
-      "model": "mekanismgenerators:block/heat_generator",
+      "model": "mekanismgenerators:block/heat_generator_active",
       "x": -90
     },
     "facing=west,open=false,active=false": {
@@ -81,7 +81,7 @@
       "y": -90
     },
     "facing=west,open=false,active=true": {
-      "model": "mekanismgenerators:block/heat_generator",
+      "model": "mekanismgenerators:block/heat_generator_active",
       "y": -90
     },
     "facing=west,open=true,active=false": {
@@ -89,7 +89,7 @@
       "y": -90
     },
     "facing=west,open=true,active=true": {
-      "model": "mekanismgenerators:block/heat_generator",
+      "model": "mekanismgenerators:block/heat_generator_active",
       "y": -90
     }
   }

@@ -1,78 +1,114 @@
-# Mekanism: Generators — Horizon port
+# Mekanism: Generators for Horizon
 
-Adds Mekanism's early power generators — Heat, Solar, Wind and Advanced Solar — with real heat, sun and altitude maths and FE output.
+A **native Horizon mod** in the flat SDK package (mod API 0.2, `.hmod`) ported from
+Mekanism: Generators 10.7.19.85 (MIT): one package carries the blocks, their items,
+models, textures, lang, loot tables, recipes and creative tab (`assets/`, `data/`)
+**and** the Rust that runs them (`src/`, compiled by the launcher against the
+pinned game build).
 
-## Overview
+Ported generators, each with its own FE buffer, `active` state, front-face
+emission and `/mekanismgenerators info` readout:
 
-Mekanism: Generators is part of the Mekanism mod family by Aidan C. Brady and the Mekanism contributors, adding power generation machines to Minecraft.
+- `mekanismgenerators:heat_generator` — burnable items become lava, the lava
+  heats a capacitor, and the Carnot conversion fills its **160,000 FE** buffer
+  (112 FE/t on fuel). Its lava tank is a real `horizon:fluids` capability, it
+  has a comparator, a menu with a drawn lava gauge and power bar whose second
+  slot drains a chargeable energy item into the buffer, and a broken one keeps
+  its FE/lava/heat on the dropped item.
+- `mekanismgenerators:solar_generator` — the sun, into **96,000 FE**
+  (44 FE/t at a plains noon), emitted downward.
+- `mekanismgenerators:wind_generator` — altitude, into **200,000 FE**
+  (60–480 FE/t), emitted front and down with the doubled maximum split
+  between the acceptors on those faces.
+- `mekanismgenerators:advanced_solar_generator` — nine sky cells averaged,
+  into **200,000 FE** (264 FE/t at a plains noon), emitted front and down
+  with the doubled maximum split between the acceptors on those faces.
+- `mekanismgenerators:bio_generator` — `c:fuels/bio` items become bioethanol
+  (200 mB an item, 1,800 a block) in a 24,000 mB tank, burned a mB a tick into
+  **160,000 FE** at the jar's **350 FE/t**, emitted from the front face.
+- `mekanismgenerators:gas_burning_generator` — a `ChemicalFuel` (ethene,
+  705 FE/t over 40 ticks a mB; hydrogen, 200 FE/t a tick a mB) from an
+  **18,000 mB** chemical tank into **200,000 FE**, emitted from the front face,
+  with its `active` state, light 13 and comparator. The tank is fed in game by
+  `/mekanismgenerators gas` (the chemical item path has no item here).
+- `mekanismgenerators:fission_reactor_casing` (+ `fission_reactor_port`,
+  `fission_fuel_assembly`, `control_rod_assembly`) — the **Fission Reactor
+  multiblock**: the casing is the controller, and right-clicking it scans the
+  connected cuboid (3–18 on every axis, casing edges, casing/port walls,
+  contiguous fuel columns each with one control rod on top). A fuelled,
+  active reactor burns `rate` mB/t of fissile fuel at **1,000,000 J/mB** into
+  a heat capacitor of **1,000 J/K per shell block**, and water fed to the
+  port's real `horizon:fluids` tank boils into steam and cools it. The pin
+  has no chemical or heat capability, so fuel, waste and steam are saved
+  ints fed by `/mekanismgenerators fission …`; the port's three jar modes
+  (`input`, `output_waste`, `output_coolant`, cycled by an empty-hand click)
+  decide which of its two real tanks it handles, and an output-mode port
+  pushes the reactor's steam or waste into adjacent fluid tanks.
+- `mekanismgenerators:turbine_casing` (+ `turbine_valve`, `turbine_vent`,
+  `turbine_rotor`, `rotational_complex`, `electromagnetic_coil`,
+  `saturating_condenser`) — the
+  **Industrial Turbine multiblock**: the casing is the controller and
+  right-clicking it scans the connected cuboid (5–17 wide and long, 3–18
+  tall, casing frame, casing/valve/vent walls, a vent at or above the
+  rotational complex), a centred rotational complex with a contiguous rotor
+  stack below it and connected coils above it. Each rotor houses up to two
+  `mekanismgenerators:turbine_blade` items in its block entity (right-click a
+  rotor with a blade installs one, a sneak-click with an empty hand or a blade
+  takes one back), and the validator sums the saved counts:
+  a rotor with no blades refuses formation, and a broken rotor drops the
+  blades it houses. A formed turbine turns its
+  saved steam into FE at `(10/28) x min(blades, coils x 4)` FE a mB of the
+  vent-capped flow, scaled by the steam tank's fill, and pushes the FE into
+  adjacent energy acceptors; the valve carries a real `horizon:fluids` steam
+  tank (upstream's valve exposes the multiblock's tank), so a pipe or another
+  machine's tank fills it and the controller drains it, while
+  `/mekanismgenerators turbine steam` remains the harness control. Each
+  saturating condenser inside the structure above the rotational complex
+  returns up to 64,000 mB/t of water to the vent tank, and the vent carries a
+  real `horizon:fluids` water tank: the controller hands the vent tank over to
+  the vents every tick and each vent emits it into adjacent fluid handlers
+  (upstream's vents extract the vent tank), so a pipe or a tank beside a vent
+  takes the water.
+- `mekanismgenerators:fusion_reactor_controller` (+ `fusion_reactor_frame`,
+  `fusion_reactor_port`, `laser_focus_matrix`) — the **Fusion Reactor
+  multiblock**: exactly 5×5×5 with the controller at the top face centre and
+  the per-face frame/casing wall grid; right-clicking a block scans it. Laser
+  energy raises the plasma (`/mekanismgenerators fusion laser`), a D-T fuel
+  charge ignites it above **100,000,000 K**, and the plasma's heat runs
+  through the casing: water from the port's real `horizon:fluids` tank boils
+  into steam and the casing's air heat drives a thermocouple into the FE
+  buffer, pushed into adjacent acceptors. The pin has no chemical or heat
+  capability, so the fuel tanks and the heat are saved values fed by
+  `/mekanismgenerators fusion …`.
 
-This repository is a clean-room Horizon port shipped as one flat `.hmod` package (mod API `0.2`). It carries the blocks, items, models, textures, lang, loot and recipes from the MIT-licensed upstream jar together with the Rust behaviour.
+Read [notes.md](notes.md) for the slice boundaries, the deviations and the full
+gap list, [FINDINGS.md](FINDINGS.md) for the upstream analysis and
+[CONTENT.md](CONTENT.md) for the carried content. The rules live in
+`src/runtime.rs` (pure, testable with `cargo test` alone); `src/lib.rs` is the
+one `impl Hooks` and `src/<generator>.rs` is each block's Part, declarations and
+command bodies. The harness commands `/mekanismgenerators info <x> <y> <z>`,
+`/mekanismgenerators energy <amount> <x> <y> <z>`,
+`/mekanismgenerators gas <amount> <x> <y> <z> [chemical]` and
+`/mekanismgenerators fission info|fuel|rate|active|water|steam … <x> <y> <z>`,
+`/mekanismgenerators turbine info|steam … <x> <y> <z>` and
+`/mekanismgenerators fusion info|laser|rate|fuel|ignite|water … <x> <y> <z>`
+exist because the generators have no ported GUI screens.
 
-## Original mod
+```sh
+# Hosted only (Tier G primary): the author-repo workflow runs the ladder
+# (fmt/test/clippy), the package build x2 with check/fits, and the full e2e
+# with the inverted SELFTEST leg; `mirror` deploys the delivered .hmod.
+bash ../tools/gh-slice.sh prepare mekanismgenerators
+bash ../tools/gh-slice.sh dispatch mekanismgenerators
+bash ../tools/gh-slice.sh watch-bg mekanismgenerators <run-id>
+bash ../tools/gh-slice.sh await mekanismgenerators <run-id>      # blocks on the local status file
+bash ../tools/gh-slice.sh mirror mekanismgenerators <run-id>     # logs + hmod-package-<run-id>
+```
 
-| | |
-|---|---|
-| Upstream mod | Mekanism: Generators 10.7.19.85 (NeoForge 1.21.1) |
-| Original authors | Aidan C. Brady, Mekanism contributors |
-| Port author | AdLf0208 |
-| Upstream repository | https://github.com/mekanism/Mekanism |
-| Project page | [Modrinth](https://modrinth.com/mod/mekanism-generators) |
-| Port kind | Clean-room Rust rewrite; carried content comes from the MIT-licensed upstream jar. |
+The in-game scenario is `tools/e2e.sh`, run hosted through the campaign's
+`ports/tools/gh-slice.sh` pipeline; it needs a launcher-built game carrying this
+package (plus the parent `mekanism` and `rangedpumps` ports for the legs that
+use their blocks) and a matching `horizon-ctl`.
 
-## Features
-
-- **Heat Generator** — turns burnable items into lava (80 mB a coal), holds 24,000 mB of lava and a 160,000 FE buffer filled through Carnot conversion (112 FE/t on fuel, 96 FE/t on six lava sides, 39 FE/t in the Nether); emits up to 1,020 FE/t from its `facing` side.
-- **Heat Generator capabilities** — exposes block energy (`horizon:energy`) and lava-only fluid (`horizon:fluids`) capabilities, an `active` state, comparator output and a vanilla menu on the fuel slot.
-- **Solar Generator** — sun-only power into a 96,000 FE buffer (50 FE/t at peak sun brightness in a peak-multiplier-1 biome, a fifth in rain), emitting from the bottom face.
-- **Wind Generator** — altitude power into a 200,000 FE buffer (60 FE/t at minimum height rising to 480 FE/t at the logical ceiling, read four blocks above), emitting from front and bottom.
-- **Advanced Solar Generator** — 200,000 FE buffer at 300 FE/t peak, averaged over the nine sky-check cells two blocks above in a 3×3 layer, emitting from front and bottom.
-- **Readouts** — `/mekanismgenerators info` prints the generator state to an operator or a player within 8 blocks; `/mekanismgenerators energy` supports the harness.
-
-### Not yet ported
-
-- Other Mekanism generators, reactors and turbine, upstream’s custom GUI screen and the `active` model — see `notes.md` gaps.
-
-## Install
-
-1. Install the [Horizon launcher](https://github.com/horizon-rust/horizon/releases).
-2. Download `mekanismgenerators.hmod` from the latest release (or build it below).
-3. Add the package to the instance's mods; the launcher checks the manifest pin.
-
-## Compatibility
-
-- Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` + horizon-mixins `e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, Minecraft Java 26.3
-- Mod API `0.2`; package kind `native-mod`; side `both`
-- Package file `mekanismgenerators.hmod`; pins are owned by `horizon-mod.toml`.
-
-## Build, test and verification
-
-Validation history is recorded per version in `VALIDATION.md`, `notes.md` and (where present) `RECEIPT.md`; the campaign runs slice acceptance in hosted GitHub Actions and the recorded logs remain the source of truth.
-
-For maintainers inspecting a checkout: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, then `cargo horizon-mod build`, `cargo horizon-mod check` and `cargo horizon-mod fits --build <pin>`.
-
-Verification record:
-- The ladder, package digest and in-game assertions (including fail-capable counterfactuals where recorded) for each version are in `VALIDATION.md`, `notes.md` and `RECEIPT.md` when present.
-
-## Licensing
-
-**Code licence:** MIT — see [`LICENSE`](LICENSE).
-
-**Assets:** The carried block/item models, textures, lang, loot, recipe and creative tab are the MIT-licensed upstream files; see `LICENSE-NOTICE.md` for the plate-texture provenance.
-
-**Attribution / source:** Mekanism: Generators by Aidan C. Brady and the Mekanism contributors. The upstream and port MIT notices are preserved in `LICENSE`; the Rust is a clean-room rewrite, not a translation of the Java.
-
-**Files:** `LICENSE`, `LICENSE-NOTICE.md`.
-
-## Links and media
-
-- Upstream repository: https://github.com/mekanism/Mekanism
-- Official Modrinth page: https://modrinth.com/mod/mekanism-generators
-
-**Media policy:** No upstream screenshots or ARR images are copied into this repository; link the official gallery instead or use generated visuals with a recorded licence basis.
-
-## Project guide
-
-- `notes.md` — slice boundary, deviations, gaps and migration record.
-- `FINDINGS.md` — upstream analysis and numbers.
-- `VALIDATION.md` — ladder and in-game evidence.
-- `RECEIPT.md` — package digest and verification.
+**Local-only** until the maintainer approves publishing (MIT, licence rank 0;
+ARCHITECTURE.md §8).

@@ -485,12 +485,25 @@ jobs:
           key: pinlauncher-${{ env.SDK_PIN }}-v1
           restore-keys: |
             pinlauncher-${{ env.SDK_PIN }}-
+      - name: Stage the three-mod e2e folder (this mod + mekanism + rangedpumps)
+        run: |
+          STAGE="$RUNNER_TEMP/e2e-mods"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/mekanismgenerators"
+          tar -C "$PWD" --exclude=./target --exclude=./Cargo.lock --exclude=./.git \
+              --exclude=./.launcher-bin --exclude=./.launcher-pinbuilt --exclude=./.minecraft \
+              --exclude=./.hmod-tool --exclude=./.sdk-cache --exclude=./e2e-shots \
+              -cf - . | tar -C "$STAGE/mekanismgenerators" -xf -
+          git clone --depth 1 https://github.com/AdLf0208/mekanism.git "$STAGE/mekanism"
+          git clone --depth 1 https://github.com/AdLf0208/ranged_pumps.git "$STAGE/rangedpumps"
+          for d in "$STAGE"/*/; do echo "  $d $(grep -m1 '^horizon =' "$d/horizon-mod.toml" 2>/dev/null)"; done
+          echo "STAGE=$STAGE" >> "$GITHUB_ENV"
       - name: native-build, released launcher (sets calls_refused on SDK calls refusal)
         id: nativebuild
         shell: bash
         run: |
           set +e
-          timeout 2400 "$LAUNCHER" native-build "$PWD" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build.log" 2>&1
+          timeout 2400 "$LAUNCHER" native-build "$STAGE" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build.log" 2>&1
           code=$?
           tail -n 30 "$RUNNER_TEMP/native-build.log"
           echo "EXIT:$code" | tee -a "$RUNNER_TEMP/native-build.log"
@@ -547,7 +560,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          timeout 2400 "$PWD/.launcher-pinbuilt/horizon-launcher" native-build "$PWD" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build-pinbuilt.log" 2>&1
+          timeout 2400 "$PWD/.launcher-pinbuilt/horizon-launcher" native-build "$STAGE" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build-pinbuilt.log" 2>&1
           code=$?
           tail -n 30 "$RUNNER_TEMP/native-build-pinbuilt.log"
           echo "EXIT:$code" | tee -a "$RUNNER_TEMP/native-build-pinbuilt.log"

@@ -1,5 +1,11 @@
 # Validation — `mekanismgenerators` 0.2.2 (slice 2, the energy output)
 
+> **This file records slice 2 only.** The current validation record for every
+> later slice (up to 0.2.12, the wind front/bottom emit split) is in
+> [`notes.md`](notes.md): each slice section carries its hosted run id, ladder
+> table, in-game quotes and the delivered package's sha256. `README.md` lists
+> what the package implements now.
+
 Pin **Horizon `0a875da91dbb0fdcb7ba8c42c11341aa229af51a`** (nightly 2026-11-20) + horizon-mixins
 `e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. Every command below ran through
 `ports/tools/build-slot.sh` (`--port .` from this directory, or `--port ports/mekanismgenerators`

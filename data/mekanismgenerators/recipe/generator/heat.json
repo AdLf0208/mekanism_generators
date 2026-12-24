@@ -6,9 +6,13 @@
     "F": "minecraft:furnace",
     "I": "#c:ingots/iron",
     "O": "#c:ingots/osmium",
-    "W": "minecraft:planks"
+    "W": "#minecraft:planks"
   },
-  "pattern": ["III", "WOW", "CFC"],
+  "pattern": [
+    "III",
+    "WOW",
+    "CFC"
+  ],
   "result": {
     "count": 1,
     "id": "mekanismgenerators:heat_generator"

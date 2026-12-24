@@ -8,8 +8,9 @@
 //! when more than four cells do, and production is
 //! `trunc(300 x sun brightness x average generation multiplier)` into a
 //! 200,000 FE buffer. This file reads the level those inputs from, ticks,
-//! and writes the result back, emitting from the front and bottom faces
-//! as upstream's `ENERGY_SIDES = {FRONT, BOTTOM}` does.
+//! and writes the result back, emitting from the front and bottom faces as
+//! upstream's `ENERGY_SIDES = {FRONT, BOTTOM}` does: one doubled-average-peak
+//! total split fairly across the acceptors on those faces.
 use mod_api::{
     self, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent, BlockEntityTickReply,
     BlockEntityTicksEvent, BlockPart, Compound, Direction, ENERGY, Host, HostTransaction, LevelRef,
@@ -18,8 +19,9 @@ use mod_api::{
 
 use crate::runtime::{
     ADVANCED_SOLAR_CAPACITY, ADVANCED_SOLAR_CELLS, ADVANCED_SOLAR_GENERATION, AdvancedSolarCell,
-    AdvancedSolarEnvironment, AdvancedSolarGenerator, advanced_cell_generation_multiplier,
-    advanced_max_output, advanced_peak_multiplier, advanced_seeing_cells, solar_peak_multiplier,
+    AdvancedSolarEnvironment, AdvancedSolarGenerator, HorizontalFacing,
+    advanced_cell_generation_multiplier, advanced_max_output, advanced_peak_multiplier,
+    advanced_seeing_cells, advanced_solar_shape, solar_peak_multiplier,
 };
 
 /// The advanced block; the block entity type declared for it carries the
@@ -55,8 +57,8 @@ pub(crate) fn declare(registrar: &mut dyn mod_api::Registrar) -> mod_api::BlockE
 /// The generator's FE buffer: 200,000 FE that a side may drain, and
 /// nothing may fill (upstream's buffer is output-only). The declared
 /// extract rate is the doubled peak at an average peak multiplier of 1
-/// (2 x 300 = 600 FE/t); the push below applies the nine cells' own
-/// doubled average peak each tick.
+/// (2 x 300 = 600 FE/t); the push below splits the nine cells' own
+/// doubled average peak across the two emit sides each tick.
 pub(crate) fn battery() -> ModEnergyBuffer {
     ModEnergyBuffer {
         capacity: ADVANCED_SOLAR_CAPACITY,
@@ -191,18 +193,6 @@ pub(crate) fn set_energy(host: &mut dyn ServerHost, pos: [i32; 3], amount: i32) 
     entity.merge_data(host, patch).ok().map(|_| energy)
 }
 
-/// The level being ticked: the one in place. The sky reads (`day_time`,
-/// `can_see_sky`, `biome_at`, `fluid_state`) answer only on it, where a
-/// plain `host.level(host.dimension())` handle reads `None` during a
-/// block-entity tick (the basic solar generator's pattern at this pin).
-fn in_place_level(host: &dyn ServerHost) -> Option<LevelRef> {
-    host.levels()
-        .list_levels()
-        .into_iter()
-        .find(|level| level.in_place(host))
-        .or_else(|| host.level(host.dimension()))
-}
-
 /// Whether one check cell sees the sun, upstream's
 /// `AdvancedSolarCheck.recheckCanSeeSun`: sky light in the dimension and
 /// an undarkened sky, then an empty fluid state at the cell with open
@@ -329,35 +319,12 @@ fn to_u32(amount: i32) -> u32 {
     u32::try_from(amount.max(0)).unwrap_or(0)
 }
 
-/// Push the buffer into the neighbour at `at`, through the face opposite
-/// `from`, as `TileEntityGenerator`'s `CableUtils.emit` does on one of
-/// the advanced generator's `FRONT`/`BOTTOM` sides: at most the doubled
-/// average peak a tick, only what the acceptor takes.
-fn emit_into(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    at: [i32; 3],
-    from: Direction,
-    state: &mut AdvancedSolarGenerator,
-    max_output: i32,
-) -> i32 {
-    let Some(target) = level.capability(&mut *host, &ENERGY, at, Some(from.opposite())) else {
-        return 0;
-    };
-    let stored = to_i32(target.amount(&mut *host));
-    let room = to_i32(target.capacity(&mut *host)).saturating_sub(stored);
-    let offer = state.output_offer(room, max_output);
-    if offer == 0 {
-        return 0;
-    }
-    let accepted = host
-        .transaction(|host, tx| Ok::<u32, ()>(target.insert(host, tx, to_u32(offer))))
-        .map_or(0, to_i32);
-    state.emit(accepted)
-}
-
-/// Emit on both of upstream's advanced sides: the block state's
-/// `facing` (the front) and the bottom.
+/// Push the buffer into the neighbours on the advanced generator's two
+/// emit sides, as `TileEntityGenerator`'s `CableUtils.emit` does: it hands
+/// `EmitUtils.sendToAcceptors` the doubled max output ONCE for all of
+/// `ENERGY_SIDES`, and that total is split fairly across the acceptor
+/// handlers (half each when both accept, the whole when one does, the
+/// excess moving to the other side when one has less room).
 fn emit(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -365,35 +332,65 @@ fn emit(
     state: &mut AdvancedSolarGenerator,
     max_output: i32,
 ) {
+    // Upstream's ENERGY_SIDES order: front first, bottom second (the
+    // remainder of an odd split goes to the earlier side).
+    let mut sides: [Option<([i32; 3], Direction)>; 2] = [None, None];
     if let Some(face) = level
         .block_property(&*host, pos, "facing")
         .as_deref()
         .and_then(facing_of)
     {
         let [dx, dy, dz] = face.normal();
-        emit_into(
-            host,
-            level,
-            [pos[0] + dx, pos[1] + dy, pos[2] + dz],
-            face,
-            state,
-            max_output,
-        );
+        sides[0] = Some(([pos[0] + dx, pos[1] + dy, pos[2] + dz], face));
     }
-    emit_into(
-        host,
-        level,
-        [pos[0], pos[1] - 1, pos[2]],
-        Direction::Down,
-        state,
-        max_output,
-    );
+    sides[1] = Some(([pos[0], pos[1] - 1, pos[2]], Direction::Down));
+
+    // Probe every acceptor's room first: the split is a decision over all
+    // sides together, not one insert at a time.
+    let mut rooms = [0_i32; 2];
+    for (i, side) in sides.iter().enumerate() {
+        let Some((at, from)) = side else { continue };
+        if let Some(target) = level.capability(&mut *host, &ENERGY, *at, Some(from.opposite())) {
+            let stored = to_i32(target.amount(&mut *host));
+            rooms[i] = to_i32(target.capacity(&mut *host)).saturating_sub(stored);
+        }
+    }
+    let shares = state.emit_shares(max_output, &rooms);
+    for (i, side) in sides.iter().enumerate() {
+        let Some((at, from)) = side else { continue };
+        if shares[i] == 0 {
+            continue;
+        }
+        let Some(target) = level.capability(&mut *host, &ENERGY, *at, Some(from.opposite())) else {
+            continue;
+        };
+        let accepted = host
+            .transaction(|host, tx| Ok::<u32, ()>(target.insert(host, tx, to_u32(shares[i]))))
+            .map_or(0, to_i32);
+        state.emit(accepted);
+    }
 }
 
 /// `TileEntityGenerator.setActive`: the block state's `active` property
 /// follows whether this tick saw the sun overall and produced FE.
 fn sync_active(host: &mut dyn ServerHost, pos: [i32; 3], active: bool) {
     let _ = host.set_block_property(pos, "active", if active { "true" } else { "false" });
+}
+
+/// Publish the block's outline and collision from its block entity
+/// (`shapes_from_block_entity`): upstream's `AttributeCustomShape` over
+/// `BlockShapes.ADVANCED_SOLAR_GENERATOR`, rotated with the block's
+/// `facing` as the model is. `block_entity_identity` answers during the
+/// entity's own tick, where `block_entity` does not; the published shapes
+/// land when the tick puts the entity back, and the same boxes again change
+/// nothing (the pin's `set_shapes` contract).
+fn publish_shape(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
+    let facing = match level.block_property(&*host, pos, "facing") {
+        Some(name) => HorizontalFacing::of(&name),
+        None => HorizontalFacing::North,
+    };
+    let boxes = advanced_solar_shape(facing);
+    crate::publish_shape(host, level, pos, &boxes);
 }
 
 /// The generator's behaviour: a block entity, ticked on the server.
@@ -431,7 +428,7 @@ impl BlockEntityPart for AdvancedSolarGeneratorPart {
         let old_sees = int(&saved, "sees") != 0;
         let old_cells = int(&saved, "cells");
         let mut state = before;
-        let level = in_place_level(host);
+        let level = crate::in_place_level(host);
         let environment = environment(host, level, pos);
         let tick = state.tick(environment);
         if let Some(level) = level {
@@ -443,6 +440,7 @@ impl BlockEntityPart for AdvancedSolarGeneratorPart {
                 advanced_max_output(&environment),
             );
             sync_active(host, pos, tick.active());
+            publish_shape(host, level, pos);
         }
         let seeing_cells = advanced_seeing_cells(&environment);
         let peak = advanced_peak_multiplier(&environment);

@@ -107,9 +107,9 @@ cmd_build() {
     done
     local tag stage before built out rc
     tag=$(nightly_tag)
-    [ -n "$tag" ] || die "the Nightly at $PIN is not installed: run ports/tools/launcher-game.sh build $MOD" 5
+    [ -n "$tag" ] || die "the Nightly at $PIN is not installed: run ports/tools/gh-slice.sh prepare (hosted) $MOD" 5
     [ -f "$VERSIONS/$tag/.local/horizon-client/$RES_VERSION/horizon-resources.json" ] \
-        || die "$tag is not prepared: run ports/tools/launcher-game.sh build $MOD" 7
+        || die "$tag is not prepared: run ports/tools/gh-slice.sh prepare (hosted) $MOD" 7
     launcher instance list --json 2>/dev/null | grep -q "\"$INSTANCE\"" \
         || launcher instance create "$INSTANCE" --json >&2 || die "instance create $INSTANCE failed" 8
     stage=$E2E_ROOT/scratch/$MOD-two-mods

@@ -1,0 +1,1 @@
+{"pools": [{"bonus_rolls": 0.0, "conditions": [{"condition": "minecraft:survives_explosion"}], "entries": [{"name": "mekanismgenerators:turbine_casing", "type": "minecraft:item"}], "name": "main", "rolls": 1.0}], "random_sequence": "mekanismgenerators:blocks/turbine_casing", "type": "minecraft:block"}

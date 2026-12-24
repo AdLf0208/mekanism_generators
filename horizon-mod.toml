@@ -1,6 +1,6 @@
 id = "mekanismgenerators"
 name = "Mekanism: Generators"
-version = "0.2.7"
+version = "0.2.28"
 description = """A port of Mekanism: Generators for Horizon: the Heat Generator and the Solar Generator. One block
 whose fuel slot turns burnable items into lava, a 24,000 mB lava tank, a heat capacitor fed by the
 burning lava, the lava beside it and an ultrawarm dimension, and a 160,000 FE buffer filled by the
@@ -13,17 +13,58 @@ It emits that buffer from its `facing` side at up to 1,020 FE/t into an acceptor
 generator then burns that lava with no fuel in the slot. Its block state carries an
 `active` property that follows burning/producing, a comparator reads the lava tank's
 fill, and using the block opens a vanilla menu on the fuel slot (coal put in there is
-consumed by the same fuel rule). The Solar Generator makes FE from the sun alone into a
+consumed by the same fuel rule) whose second slot drains a chargeable energy item into
+the buffer. The Solar Generator makes FE from the sun alone into a
 96,000 FE buffer (50 FE/t at peak sun brightness in a biome with peak multiplier 1, a
 fifth of the peak while it rains), emits from its bottom face, and reads `active` while
-it produces. The Wind Generator makes FE from altitude into a 200,000 FE buffer
+it produces. Its outline and collision are upstream's own panel shape. The Wind Generator makes FE from altitude into a 200,000 FE buffer
 (60 FE/t at the minimum height rising to 480 FE/t at the logical ceiling, read four
-blocks above the block), emits from its front and bottom faces, and reads `active`
+blocks above the block), emits from its front and bottom faces with its doubled
+maximum split between the acceptors there, and reads `active`
 while it produces. The Advanced Solar Generator makes FE from the sun alone into a
 200,000 FE buffer (300 FE/t at peak sun brightness, averaged over the nine sky-check
-cells two blocks above it in a 3x3 layer), emits from its front and bottom faces, and
-reads `active` while it produces. Not yet ported: the other generators, the reactors
-and turbine, upstream's custom GUI screen and the `active` model."""
+cells two blocks above it in a 3x3 layer), emits from its front and bottom faces with
+its doubled maximum split between the acceptors there, and reads `active` while it
+produces. A broken heat generator's item carries its FE,
+lava and heat and restores them when placed; its `active` state shows upstream's
+active model, emits light 13, rises smoke and flame and hums while it works, and
+its menu draws the lava gauge and power bar, and its outline and collision are
+upstream's own drum shape, rotated with its facing. The Bio Generator turns `c:fuels/bio`
+items into bioethanol (200 mB an item, 1,800 a block) in a 24,000 mB tank and
+burns a mB a tick into a 160,000 FE buffer at 350 FE/t, emitting from its front
+face. The Gas-Burning Generator burns a ChemicalFuel (ethene or hydrogen) from
+its 18,000 mB chemical tank into a 200,000 FE buffer at the fuel's own rate
+(ethene 705 FE/t over 40 ticks a mB, hydrogen 200 FE/t a tick a mB), emitting
+from its front face, with its `active` state, light 13 and comparator. The
+Fission Reactor is a multiblock: its casing is the controller, right-clicking
+it forms the connected cuboid (3-18 on every axis, casing edges, casing/port
+walls, contiguous fuel columns each with one control rod on top), and a fuelled
+active reactor burns its rate of fissile fuel into heat while water in the
+port's real fluid tank boils into steam and cools it. Its port has the jar's
+three modes (input, output waste, output coolant, cycled by an empty-hand
+click): in an output mode the port carries the reactor's steam or waste in a
+second real fluid tank, pushes it into adjacent fluid tanks, and stops taking
+water. The Industrial Turbine is
+a multiblock too: its casing validates the connected cuboid (5-17 wide and long,
+3-18 tall, casing frame, casing/valve/vent walls, a vent at or above the
+rotational complex), a centred rotational complex with a contiguous rotor stack
+below it and connected electromagnetic coils above it, and a formed turbine
+turns its saved steam into FE at (10/28) x min(blades, coils x 4) FE a mB of the
+vent-capped flow, scaled by how full its steam tank is, pushing the FE into
+adjacent energy acceptors (each rotor houses up to two Turbine Blades
+installed by right-clicking it, a sneak-click taking one back into the hand,
+and the validator sums the saved counts, so
+an empty rotor refuses formation; a broken rotor drops the blades it houses); steam enters through the valve's real fluid tank (a
+pipe or another machine's tank fills it) because the pin has no chemical
+capability, and saturating condensers placed inside it above the rotational
+complex return water to its vent tank (64,000 mB a condenser) whose vent
+carries a real water tank the controller hands it to every tick, the vents
+emitting it into adjacent fluid handlers. The Fusion
+Reactor is a multiblock too: a
+5x5x5 shell with its controller at the top face centre forms against the
+per-face frame/casing grid, laser energy heats its plasma, a D-T fuel charge
+ignites it above 100,000,000 K, and the plasma's heat boils water into steam
+and drives a thermocouple into its FE buffer."""
 authors = ["Aidan C. Brady", "AdLf0208"]
 license = "MIT"
 homepage = "https://github.com/AdLf0208/mekanismgenerators"
@@ -40,6 +81,6 @@ side = "both"
 capabilities = ["registries"]
 
 [native]
-game = "26.3"
-horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
-mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+game = "26.4.1"
+horizon = "ee172b7b26ebc080a62d0914363e5e3c4de68c84"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"

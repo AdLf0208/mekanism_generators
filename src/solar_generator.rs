@@ -16,8 +16,8 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    SOLAR_CAPACITY, SOLAR_GENERATION, SolarEnvironment, SolarGenerator, solar_max_output,
-    solar_peak_multiplier,
+    HorizontalFacing, SOLAR_CAPACITY, SOLAR_GENERATION, SolarEnvironment, SolarGenerator,
+    solar_generator_shape, solar_max_output, solar_peak_multiplier,
 };
 
 /// The slice's second block; the block entity type declared for it carries
@@ -280,6 +280,22 @@ fn sync_active(host: &mut dyn ServerHost, pos: [i32; 3], active: bool) {
     let _ = host.set_block_property(pos, "active", if active { "true" } else { "false" });
 }
 
+/// Publish the block's outline and collision from its block entity
+/// (`shapes_from_block_entity`): upstream's `AttributeCustomShape` over
+/// `BlockShapes.SOLAR_GENERATOR`, rotated with the block's `facing` as the
+/// model is (the heat generator's pattern). `block_entity_identity` answers
+/// during the entity's own tick, where `block_entity` does not; the
+/// published shapes land when the tick puts the entity back, and the same
+/// boxes again change nothing (the pin's `set_shapes` contract).
+fn publish_solar_shape(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
+    let facing = match level.block_property(&*host, pos, "facing") {
+        Some(name) => HorizontalFacing::of(&name),
+        None => HorizontalFacing::North,
+    };
+    let boxes = solar_generator_shape(facing);
+    crate::publish_shape(host, level, pos, &boxes);
+}
+
 /// The generator's behaviour: a block entity, ticked on the server.
 pub(crate) struct SolarGeneratorPart;
 
@@ -325,6 +341,9 @@ impl BlockEntityPart for SolarGeneratorPart {
         if let Some(level) = level {
             emit_down(host, level, pos, &mut state, solar_max_output(&environment));
             sync_active(host, pos, tick.active());
+            // The block's own shape, from the block entity: the declared
+            // `shapes_from_block_entity` publishes what this tick hands it.
+            publish_solar_shape(host, level, pos);
         }
         let peak = solar_peak_multiplier(
             environment.temperature,

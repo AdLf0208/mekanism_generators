@@ -1103,6 +1103,114 @@ pub fn solar_generator_shape(facing: HorizontalFacing) -> [[f64; 6]; SOLAR_GENER
     SOLAR_GENERATOR_SHAPE.map(|b| turn_box(b, quarters))
 }
 
+/// Boxes in the Wind Generator's shape.
+pub const WIND_GENERATOR_BOXES: usize = 21;
+
+/// The Wind Generator's outline and collision boxes, in block units, from
+/// upstream `BlockShapes.WIND_GENERATOR` (tag `v1.21.1-10.7.19.85`): twenty-one
+/// boxes in block pixels, combined, in upstream's order: the blade housing,
+/// the small base, its bracket, the hub, the cap, the bottom platform, the
+/// five tail vanes, the collar and the eight tower segments. The model reaches
+/// y = 75.5 pixels (4.71875 blocks).
+pub const WIND_GENERATOR_SHAPE: [[f64; 6]; WIND_GENERATOR_BOXES] = [
+    [0.28125, 4.28125, 0.25, 0.71875, 4.71875, 0.8125],
+    [0.3125, 0.3125, 0.0625, 0.6875, 0.6875, 0.6875],
+    [0.375, 0.1875, 0.15625, 0.625, 0.3125, 0.28125],
+    [0.25, 0.25, 0.0, 0.75, 0.75, 0.0625],
+    [0.125, 0.0625, 0.125, 0.875, 0.1875, 0.875],
+    [0.0, 0.0, 0.0, 1.0, 0.125, 1.0],
+    [0.34375, 4.28125, 0.8125, 0.65625, 4.67625, 0.89375],
+    [0.34375, 4.296875, 0.89375, 0.65625, 4.63125, 0.93125],
+    [0.40625, 4.3, 0.93125, 0.59375, 4.6125, 0.95625],
+    [0.40625, 4.3125, 0.95625, 0.59375, 4.5, 0.975],
+    [0.40625, 4.3125, 0.975, 0.59375, 4.39375, 1.0],
+    [0.328125, 4.1875, 0.328125, 0.671875, 4.375, 0.671875],
+    [0.3125, 3.6875, 0.3125, 0.6875, 4.1875, 0.6875],
+    [0.296875, 3.1875, 0.296875, 0.703125, 3.6875, 0.703125],
+    [0.28125, 2.6875, 0.28125, 0.71875, 3.1875, 0.71875],
+    [0.265625, 2.1875, 0.265625, 0.734375, 2.6875, 0.734375],
+    [0.25, 1.6875, 0.25, 0.75, 2.1875, 0.75],
+    [0.234375, 1.1875, 0.234375, 0.765625, 1.6875, 0.765625],
+    [0.21875, 0.6875, 0.21875, 0.78125, 1.1875, 0.78125],
+    [0.203125, 0.9375, 0.203125, 0.796875, 1.1875, 0.796875],
+    [0.1875, 0.1875, 0.1875, 0.8125, 0.9375, 0.8125],
+];
+
+/// The Wind Generator's shape as one facing shows it.
+#[must_use]
+pub fn wind_generator_shape(facing: HorizontalFacing) -> [[f64; 6]; WIND_GENERATOR_BOXES] {
+    let quarters = facing.quarters();
+    WIND_GENERATOR_SHAPE.map(|b| turn_box(b, quarters))
+}
+
+/// Boxes in the Bio Generator's shape.
+pub const BIO_GENERATOR_BOXES: usize = 6;
+
+/// The Bio Generator's outline and collision boxes, in block units, from
+/// upstream `BlockShapes.BIO_GENERATOR` (tag `v1.21.1-10.7.19.85`): six boxes
+/// combined and turned `Rotation.CLOCKWISE_180`, in upstream's order after
+/// that rotation: the base, bar, sideRight, sideLeft, back and glass.
+pub const BIO_GENERATOR_SHAPE: [[f64; 6]; BIO_GENERATOR_BOXES] = [
+    [0.0, 0.0, 0.0, 1.0, 0.4375, 1.0],
+    [0.1875, 0.875625, 0.061875, 0.8125, 0.938125, 0.124375],
+    [0.8125, 0.4375, 0.0, 1.0, 1.0, 0.5],
+    [0.0, 0.4375, 0.0, 0.1875, 1.0, 0.5],
+    [0.0, 0.4375, 0.5, 1.0, 1.0, 1.0],
+    [0.125, 0.4375, 0.0625, 0.875, 0.9375, 0.5],
+];
+
+/// The Bio Generator's shape as one facing shows it (`BIO_GENERATOR_SHAPE`
+/// already has upstream's `Rotation.CLOCKWISE_180` folded in).
+#[must_use]
+pub fn bio_generator_shape(facing: HorizontalFacing) -> [[f64; 6]; BIO_GENERATOR_BOXES] {
+    let quarters = facing.quarters();
+    BIO_GENERATOR_SHAPE.map(|b| turn_box(b, quarters))
+}
+
+/// Boxes in the Gas-Burning Generator's shape.
+pub const GAS_BURNING_GENERATOR_BOXES: usize = 23;
+
+/// The Gas-Burning Generator's outline and collision boxes, in block units,
+/// from upstream `BlockShapes.GAS_BURNING_GENERATOR` (tag
+/// `v1.21.1-10.7.19.85`): twenty-three boxes in block pixels, combined, in
+/// upstream's order: the twelve port and bottom connectors, the chamber, four
+/// tanks, the base, the platform and the four side ports. The angled connector
+/// reaches y = 18.0858 pixels (1.1303625 blocks).
+pub const GAS_BURNING_GENERATOR_SHAPE: [[f64; 6]; GAS_BURNING_GENERATOR_BOXES] = [
+    [0.25, 0.75, 0.8125, 0.75, 0.8125, 0.875],
+    [0.25, 0.7096, 0.7904, 0.75, 0.80335, 0.8529],
+    [0.03125, 0.75, 0.25, 0.125, 0.8125, 0.75],
+    [0.125, 0.75, 0.25, 0.1875, 0.8125, 0.75],
+    [0.0625, 0.3125, 0.25, 0.125, 0.3125, 0.75],
+    [0.25, 0.3125, 0.875, 0.75, 0.3125, 0.9375],
+    [0.875, 0.3125, 0.25, 0.9375, 0.3125, 0.75],
+    [0.25, 0.3125, 0.0625, 0.75, 0.3125, 0.125],
+    [0.25, 0.75, 0.125, 0.75, 0.8125, 0.1875],
+    [0.25, 0.6654, 0.12879375, 0.75, 0.75915, 0.19129375],
+    [0.80269375, 1.0678625, 0.25, 0.89644375, 1.1303625, 0.75],
+    [0.8125, 0.75, 0.25, 0.875, 0.8125, 0.75],
+    [0.1875, 0.375, 0.1875, 0.8125, 1.0, 0.8125],
+    [0.75, 0.3125, 0.0625, 0.9375, 0.875, 0.25],
+    [0.0625, 0.3125, 0.0625, 0.25, 0.875, 0.25],
+    [0.0625, 0.3125, 0.75, 0.25, 0.875, 0.9375],
+    [0.75, 0.3125, 0.75, 0.9375, 0.875, 0.9375],
+    [0.0, 0.0, 0.0, 1.0, 0.25, 1.0],
+    [0.125, 0.25, 0.125, 0.875, 0.3125, 0.875],
+    [0.25, 0.25, 0.0, 0.75, 0.75, 0.0625],
+    [0.9375, 0.25, 0.25, 1.0, 0.75, 0.75],
+    [0.25, 0.25, 0.9375, 0.75, 0.75, 1.0],
+    [0.0, 0.25, 0.25, 0.0625, 0.75, 0.75],
+];
+
+/// The Gas-Burning Generator's shape as one facing shows it.
+#[must_use]
+pub fn gas_burning_generator_shape(
+    facing: HorizontalFacing,
+) -> [[f64; 6]; GAS_BURNING_GENERATOR_BOXES] {
+    let quarters = facing.quarters();
+    GAS_BURNING_GENERATOR_SHAPE.map(|b| turn_box(b, quarters))
+}
+
 /// The Bio Generator's FE buffer capacity (`storage.bioGenerator`, 160,000
 /// FE in `GeneratorsStorageConfig`).
 pub const BIO_CAPACITY: i32 = 160_000;
@@ -2768,6 +2876,335 @@ mod tests {
         assert_eq!(
             solar_generator_shape(HorizontalFacing::of("down")),
             SOLAR_GENERATOR_SHAPE
+        );
+    }
+
+    /// Upstream's `BlockShapes.WIND_GENERATOR` boxes in pixels, transcribed by
+    /// hand from the tag's source in its own order: the blade housing, the
+    /// small base, its bracket, the hub, the cap, the bottom platform, the
+    /// five tail vanes, the collar and the eight tower segments.
+    const UPSTREAM_WIND_PIXELS: [[f64; 6]; 21] = [
+        [4.5, 68.5, 4.0, 11.5, 75.5, 13.0],
+        [5.0, 5.0, 1.0, 11.0, 11.0, 11.0],
+        [6.0, 3.0, 2.5, 10.0, 5.0, 4.5],
+        [4.0, 4.0, 0.0, 12.0, 12.0, 1.0],
+        [2.0, 1.0, 2.0, 14.0, 3.0, 14.0],
+        [0.0, 0.0, 0.0, 16.0, 2.0, 16.0],
+        [5.5, 68.5, 13.0, 10.5, 74.82, 14.3],
+        [5.5, 68.75, 14.3, 10.5, 74.1, 14.9],
+        [6.5, 68.8, 14.9, 9.5, 73.8, 15.3],
+        [6.5, 69.0, 15.3, 9.5, 72.0, 15.6],
+        [6.5, 69.0, 15.6, 9.5, 70.3, 16.0],
+        [5.25, 67.0, 5.25, 10.75, 70.0, 10.75],
+        [5.0, 59.0, 5.0, 11.0, 67.0, 11.0],
+        [4.75, 51.0, 4.75, 11.25, 59.0, 11.25],
+        [4.5, 43.0, 4.5, 11.5, 51.0, 11.5],
+        [4.25, 35.0, 4.25, 11.75, 43.0, 11.75],
+        [4.0, 27.0, 4.0, 12.0, 35.0, 12.0],
+        [3.75, 19.0, 3.75, 12.25, 27.0, 12.25],
+        [3.5, 11.0, 3.5, 12.5, 19.0, 12.5],
+        [3.25, 15.0, 3.25, 12.75, 19.0, 12.75],
+        [3.0, 3.0, 3.0, 13.0, 15.0, 13.0],
+    ];
+
+    #[test]
+    fn the_wind_shape_is_upstreams_twenty_one_boxes() {
+        assert_eq!(WIND_GENERATOR_BOXES, 21);
+        let scaled: Vec<[f64; 6]> = WIND_GENERATOR_SHAPE
+            .iter()
+            .map(|b| b.map(|v| v * 16.0))
+            .collect();
+        assert_eq!(
+            scaled,
+            UPSTREAM_WIND_PIXELS.to_vec(),
+            "the shape is upstream's box list, in its order, in block units"
+        );
+    }
+
+    #[test]
+    fn a_facing_turns_the_wind_shape_as_the_model_does() {
+        let pixels = |facing| wind_generator_shape(facing)[6].map(|v| v * 16.0);
+        let near = |got: [f64; 6], want: [f64; 6]| {
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-9, "got {got:?}, want {want:?}");
+            }
+        };
+        near(
+            pixels(HorizontalFacing::North),
+            [5.5, 68.5, 13.0, 10.5, 74.82, 14.3],
+        );
+        near(
+            pixels(HorizontalFacing::East),
+            [1.7, 68.5, 5.5, 3.0, 74.82, 10.5],
+        );
+        near(
+            pixels(HorizontalFacing::South),
+            [5.5, 68.5, 1.7, 10.5, 74.82, 3.0],
+        );
+        near(
+            pixels(HorizontalFacing::West),
+            [13.0, 68.5, 5.5, 14.3, 74.82, 10.5],
+        );
+    }
+
+    #[test]
+    fn the_wind_shape_reaches_far_above_the_cell() {
+        let boxes = wind_generator_shape(HorizontalFacing::North);
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for b in boxes {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(b[axis]);
+                hi[axis] = hi[axis].max(b[axis + 3]);
+            }
+        }
+        assert_eq!(lo, [0.0, 0.0, 0.0]);
+        assert_eq!(
+            hi,
+            [1.0, 75.5 / 16.0, 1.0],
+            "the blade top is y=75.5 pixels"
+        );
+        assert!(
+            !boxes.contains(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+            "not the template's full cube"
+        );
+        let contains = |point: [f64; 3]| {
+            boxes
+                .iter()
+                .any(|b| (0..3).all(|axis| point[axis] >= b[axis] && point[axis] <= b[axis + 3]))
+        };
+        assert!(contains([0.5, 0.05, 0.5]), "the bottom platform is solid");
+        assert!(contains([0.5, 2.5, 0.5]), "the tower is solid");
+        assert!(contains([0.5, 4.5, 0.85]), "the tail vane is solid");
+        assert!(
+            !contains([0.1, 2.5, 0.1]),
+            "the open corner around the tower is empty (a cube would be solid there)"
+        );
+        assert!(!contains([0.5, 4.9, 0.5]), "above the blades is open");
+    }
+
+    #[test]
+    fn a_vertical_facing_keeps_the_wind_shape_upright() {
+        assert_eq!(
+            wind_generator_shape(HorizontalFacing::North),
+            WIND_GENERATOR_SHAPE
+        );
+        assert_eq!(
+            wind_generator_shape(HorizontalFacing::of("up")),
+            WIND_GENERATOR_SHAPE
+        );
+        assert_eq!(
+            wind_generator_shape(HorizontalFacing::of("down")),
+            WIND_GENERATOR_SHAPE
+        );
+    }
+
+    /// Upstream's `BlockShapes.BIO_GENERATOR` six boxes after
+    /// `VoxelShapeUtils.rotate(..., Rotation.CLOCKWISE_180)`, in pixels. The
+    /// independent oracle for the constant under test.
+    const UPSTREAM_BIO_PIXELS: [[f64; 6]; 6] = [
+        [0.0, 0.0, 0.0, 16.0, 7.0, 16.0],
+        [3.0, 14.01, 0.99, 13.0, 15.01, 1.99],
+        [13.0, 7.0, 0.0, 16.0, 16.0, 8.0],
+        [0.0, 7.0, 0.0, 3.0, 16.0, 8.0],
+        [0.0, 7.0, 8.0, 16.0, 16.0, 16.0],
+        [2.0, 7.0, 1.0, 14.0, 15.0, 8.0],
+    ];
+
+    #[test]
+    fn the_bio_shape_is_upstreams_six_boxes_turned_180() {
+        assert_eq!(BIO_GENERATOR_BOXES, 6);
+        let scaled: Vec<[f64; 6]> = BIO_GENERATOR_SHAPE
+            .iter()
+            .map(|b| b.map(|v| v * 16.0))
+            .collect();
+        assert_eq!(
+            scaled,
+            UPSTREAM_BIO_PIXELS.to_vec(),
+            "the shape is upstream's combine rotated CLOCKWISE_180, in block units"
+        );
+    }
+
+    #[test]
+    fn a_facing_turns_the_bio_shape_as_the_model_does() {
+        let pixels = |facing| bio_generator_shape(facing)[1].map(|v| v * 16.0);
+        assert_eq!(
+            pixels(HorizontalFacing::North),
+            [3.0, 14.01, 0.99, 13.0, 15.01, 1.99]
+        );
+        assert_eq!(
+            pixels(HorizontalFacing::East),
+            [14.01, 14.01, 3.0, 15.01, 15.01, 13.0],
+            "east is y=90: (x,z) -> (1-z, x)"
+        );
+        assert_eq!(
+            pixels(HorizontalFacing::South),
+            [3.0, 14.01, 14.01, 13.0, 15.01, 15.01],
+            "south is y=180: (x,z) -> (1-x, 1-z)"
+        );
+    }
+
+    #[test]
+    fn the_bio_shape_has_the_cells_holes_the_cube_does_not() {
+        let boxes = bio_generator_shape(HorizontalFacing::North);
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for b in boxes {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(b[axis]);
+                hi[axis] = hi[axis].max(b[axis + 3]);
+            }
+        }
+        assert_eq!(lo, [0.0, 0.0, 0.0]);
+        assert_eq!(hi, [1.0, 1.0, 1.0]);
+        assert!(
+            !boxes.contains(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+            "not the template's full cube"
+        );
+        let contains = |point: [f64; 3]| {
+            boxes
+                .iter()
+                .any(|b| (0..3).all(|axis| point[axis] >= b[axis] && point[axis] <= b[axis + 3]))
+        };
+        assert!(contains([0.5, 0.2, 0.5]), "the base is solid");
+        assert!(contains([0.5, 0.7, 0.75]), "the back wall is solid");
+        assert!(contains([0.9, 0.7, 0.25]), "the right side is solid");
+        assert!(
+            !contains([0.5, 0.96, 0.1]),
+            "above the glass front is open (a cube would be solid there)"
+        );
+        assert!(
+            !contains([0.5, 0.96, 0.4]),
+            "the gap above the glass front is open (a cube would be solid there)"
+        );
+    }
+
+    #[test]
+    fn a_vertical_facing_keeps_the_bio_shape_upright() {
+        assert_eq!(
+            bio_generator_shape(HorizontalFacing::North),
+            BIO_GENERATOR_SHAPE
+        );
+        assert_eq!(
+            bio_generator_shape(HorizontalFacing::of("up")),
+            BIO_GENERATOR_SHAPE
+        );
+        assert_eq!(
+            bio_generator_shape(HorizontalFacing::of("down")),
+            BIO_GENERATOR_SHAPE
+        );
+    }
+
+    /// Upstream's `BlockShapes.GAS_BURNING_GENERATOR` boxes in pixels, in its
+    /// own order: the twelve port/bottom connectors, the chamber, the four
+    /// tanks, the base and platform, and the four side ports.
+    const UPSTREAM_GAS_PIXELS: [[f64; 6]; 23] = [
+        [4.0, 12.0, 13.0, 12.0, 13.0, 14.0],
+        [4.0, 11.3536, 12.6464, 12.0, 12.8536, 13.6464],
+        [0.5, 12.0, 4.0, 2.0, 13.0, 12.0],
+        [2.0, 12.0, 4.0, 3.0, 13.0, 12.0],
+        [1.0, 5.0, 4.0, 2.0, 5.0, 12.0],
+        [4.0, 5.0, 14.0, 12.0, 5.0, 15.0],
+        [14.0, 5.0, 4.0, 15.0, 5.0, 12.0],
+        [4.0, 5.0, 1.0, 12.0, 5.0, 2.0],
+        [4.0, 12.0, 2.0, 12.0, 13.0, 3.0],
+        [4.0, 10.6464, 2.0607, 12.0, 12.1464, 3.0607],
+        [12.8431, 17.0858, 4.0, 14.3431, 18.0858, 12.0],
+        [13.0, 12.0, 4.0, 14.0, 13.0, 12.0],
+        [3.0, 6.0, 3.0, 13.0, 16.0, 13.0],
+        [12.0, 5.0, 1.0, 15.0, 14.0, 4.0],
+        [1.0, 5.0, 1.0, 4.0, 14.0, 4.0],
+        [1.0, 5.0, 12.0, 4.0, 14.0, 15.0],
+        [12.0, 5.0, 12.0, 15.0, 14.0, 15.0],
+        [0.0, 0.0, 0.0, 16.0, 4.0, 16.0],
+        [2.0, 4.0, 2.0, 14.0, 5.0, 14.0],
+        [4.0, 4.0, 0.0, 12.0, 12.0, 1.0],
+        [15.0, 4.0, 4.0, 16.0, 12.0, 12.0],
+        [4.0, 4.0, 15.0, 12.0, 12.0, 16.0],
+        [0.0, 4.0, 4.0, 1.0, 12.0, 12.0],
+    ];
+
+    #[test]
+    fn the_gas_shape_is_upstreams_twenty_three_boxes() {
+        assert_eq!(GAS_BURNING_GENERATOR_BOXES, 23);
+        let scaled: Vec<[f64; 6]> = GAS_BURNING_GENERATOR_SHAPE
+            .iter()
+            .map(|b| b.map(|v| v * 16.0))
+            .collect();
+        assert_eq!(
+            scaled,
+            UPSTREAM_GAS_PIXELS.to_vec(),
+            "the shape is upstream's box list, in its order, in block units"
+        );
+    }
+
+    #[test]
+    fn a_facing_turns_the_gas_shape_as_the_model_does() {
+        let pixels = |facing| gas_burning_generator_shape(facing)[10].map(|v| v * 16.0);
+        let near = |got: [f64; 6], want: [f64; 6]| {
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-9, "got {got:?}, want {want:?}");
+            }
+        };
+        near(
+            pixels(HorizontalFacing::North),
+            [12.8431, 17.0858, 4.0, 14.3431, 18.0858, 12.0],
+        );
+        near(
+            pixels(HorizontalFacing::East),
+            [4.0, 17.0858, 12.8431, 12.0, 18.0858, 14.3431],
+        );
+        near(
+            pixels(HorizontalFacing::South),
+            [1.6569, 17.0858, 4.0, 3.1569, 18.0858, 12.0],
+        );
+    }
+
+    #[test]
+    fn the_gas_shape_reaches_above_the_cell_and_has_holes() {
+        let boxes = gas_burning_generator_shape(HorizontalFacing::North);
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for b in boxes {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(b[axis]);
+                hi[axis] = hi[axis].max(b[axis + 3]);
+            }
+        }
+        assert_eq!(lo, [0.0, 0.0, 0.0]);
+        assert_eq!(hi, [1.0, 18.0858 / 16.0, 1.0]);
+        assert!(
+            !boxes.contains(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+            "not the template's full cube"
+        );
+        let contains = |point: [f64; 3]| {
+            boxes
+                .iter()
+                .any(|b| (0..3).all(|axis| point[axis] >= b[axis] && point[axis] <= b[axis + 3]))
+        };
+        assert!(contains([0.5, 0.1, 0.5]), "the base is solid");
+        assert!(contains([0.5, 0.7, 0.5]), "the chamber is solid");
+        assert!(contains([0.85, 1.1, 0.5]), "the angled connector is solid");
+        assert!(
+            !contains([0.5, 1.1, 0.5]),
+            "above the chamber is open (a cube would be solid there)"
+        );
+        assert!(!contains([0.5, 0.78, 0.03]), "above the port bar is open");
+    }
+
+    #[test]
+    fn a_vertical_facing_keeps_the_gas_shape_upright() {
+        assert_eq!(
+            gas_burning_generator_shape(HorizontalFacing::North),
+            GAS_BURNING_GENERATOR_SHAPE
+        );
+        assert_eq!(
+            gas_burning_generator_shape(HorizontalFacing::of("up")),
+            GAS_BURNING_GENERATOR_SHAPE
+        );
+        assert_eq!(
+            gas_burning_generator_shape(HorizontalFacing::of("down")),
+            GAS_BURNING_GENERATOR_SHAPE
         );
     }
 

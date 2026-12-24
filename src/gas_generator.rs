@@ -16,7 +16,7 @@ use mod_api::{
 
 use crate::runtime::{
     Burn, GAS_BASE_OUTPUT, GAS_CAPACITY, GAS_TANK_CAPACITY, GasFuel, GasGenerator, GasTick,
-    gas_comparator_strength,
+    HorizontalFacing, gas_burning_generator_shape, gas_comparator_strength,
 };
 
 /// The generator's block; the block entity type declared for it carries the
@@ -161,6 +161,19 @@ fn emit_front(
 /// follows whether this tick burned. A no-op when unchanged.
 fn sync_active(host: &mut dyn ServerHost, pos: [i32; 3], active: bool) {
     let _ = host.set_block_property(pos, "active", if active { "true" } else { "false" });
+}
+
+/// Publish the block's outline and collision from its block entity
+/// (`shapes_from_block_entity`): upstream's `AttributeCustomShape` over
+/// `BlockShapes.GAS_BURNING_GENERATOR`, rotated with the block's `facing` as
+/// the model is.
+fn publish_gas_shape(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
+    let facing = match level.block_property(&*host, pos, "facing") {
+        Some(name) => HorizontalFacing::of(&name),
+        None => HorizontalFacing::North,
+    };
+    let boxes = gas_burning_generator_shape(facing);
+    crate::publish_shape(host, level, pos, &boxes);
 }
 
 /// What `/mekanismgenerators info` prints about one gas generator.
@@ -334,6 +347,7 @@ impl BlockEntityPart for GasGeneratorPart {
             let max_output = state.max_output(tick.produced);
             emit_front(host, level, pos, &mut state, max_output);
             sync_active(host, pos, tick.active);
+            publish_gas_shape(host, level, pos);
             crate::signal::publish(host, level, pos, gas_comparator_strength(state.gas));
         }
         write(&mut saved, &state, tick);

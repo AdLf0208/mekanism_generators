@@ -92,6 +92,12 @@
 #    total is split across the two acceptors (half each), by exact
 #    tick-stamped buffer accounting while a cube above stays at 0.
 #    `SELFTEST=advanced-emit` inverts the split assertion.
+#  - **wind/bio/gas block-entity shapes**: the level's own shape tables answer
+#    upstream's `BlockShapes` boxes for the wind (21), bio (6, rotated 180)
+#    and gas-burning (23) generators, with their exact union volumes, and a
+#    player dropped onto the wind generator stands on its blade at
+#    y=101.6875 (the tower's 27-pixel ledge, above the cube's 101.0) while a
+#    stone control stops at the cube top. `SELFTEST=wind-shape` inverts it.
 #  - **heat-remainder**: an idle heat generator's cell reads block light 0
 #    (`ctl light`) and a burning one's reads the jar's 13; a charged
 #    generator broken in survival (iron pickaxe) drops an item whose
@@ -1924,6 +1930,132 @@ if [ "$SELFTEST" = shape ]; then
     fail "SELFTEST=shape flipped: the player stands at $tall_y on the advanced generator's tall collision as it should (a full cube would stop them at 101.0) (selftest: must fail)"
 fi
 
+echo "== the wind, bio and gas generators' block-entity shapes are their own model shapes =="
+# Upstream: GeneratorsBlockTypes carries AttributeCustomShape(BlockShapes.<ID>)
+# for each: WIND_GENERATOR 21 boxes (reaching y=75.5 px), BIO_GENERATOR 6
+# boxes rotated CLOCKWISE_180, GAS_BURNING_GENERATOR 23 boxes (reaching
+# y=18.0858 px). The port declares shapes_from_block_entity on all three
+# blocks and publishes the same boxes from their block entities; /mekanismgenerators
+# shape reads the level's own shape tables. Clear cells so the drop below is clean.
+place 16 100 20 "mekanismgenerators:wind_generator[facing=north]"
+place 18 100 20 "mekanismgenerators:bio_generator[facing=north]"
+place 20 100 20 "mekanismgenerators:gas_burning_generator[facing=north]"
+wind_shape_line=$(shape_info 16 100 20)
+bio_shape_line=$(shape_info 18 100 20)
+gas_shape_line=$(shape_info 20 100 20)
+echo "  wind shape: $wind_shape_line"
+echo "  bio shape: $bio_shape_line"
+echo "  gas shape: $gas_shape_line"
+python3 - "$wind_shape_line" "$bio_shape_line" "$gas_shape_line" <<'PY'
+import re, sys
+def parse(line, label):
+    m = re.search(r'outline (\d+) (.*); collision (\d+) (.*)$', line)
+    if not m:
+        sys.exit(f"{label} shape line does not parse: {line!r}")
+    boxes = lambda t: [[float(v) for v in b.split(',')] for b in re.findall(r'\[([^\[\]]+)\]', t)]
+    return boxes(m.group(2)), boxes(m.group(4))
+def union(bs):
+    return [min(b[i] for b in bs) for i in range(3)] + [max(b[i + 3] for b in bs) for i in range(3)]
+def inside(bs, p):
+    return any(all(p[a] >= b[a] and p[a] <= b[a + 3] for a in range(3)) for b in bs)
+def volume(bs):
+    xs = sorted({v for b in bs for v in (b[0], b[3])})
+    zs = sorted({v for b in bs for v in (b[2], b[5])})
+    total = 0.0
+    for x0, x1 in zip(xs, xs[1:]):
+        for z0, z1 in zip(zs, zs[1:]):
+            ys = sorted((b[1], b[4]) for b in bs if b[0] <= x0 and x1 <= b[3] and b[2] <= z0 and z1 <= b[5])
+            h, cur = 0.0, None
+            for lo, hi in ys:
+                if cur is None:
+                    cur = [lo, hi]
+                elif lo <= cur[1]:
+                    cur[1] = max(cur[1], hi)
+                else:
+                    h += cur[1] - cur[0]
+                    cur = [lo, hi]
+            if cur:
+                h += cur[1] - cur[0]
+            total += (x1 - x0) * (z1 - z0) * h
+    return total
+# Upstream BlockShapes.WIND_GENERATOR, in pixels, in its own order.
+wind = [
+    [4.5, 68.5, 4, 11.5, 75.5, 13], [5, 5, 1, 11, 11, 11], [6, 3, 2.5, 10, 5, 4.5],
+    [4, 4, 0, 12, 12, 1], [2, 1, 2, 14, 3, 14], [0, 0, 0, 16, 2, 16],
+    [5.5, 68.5, 13, 10.5, 74.82, 14.3], [5.5, 68.75, 14.3, 10.5, 74.1, 14.9],
+    [6.5, 68.8, 14.9, 9.5, 73.8, 15.3], [6.5, 69, 15.3, 9.5, 72, 15.6],
+    [6.5, 69, 15.6, 9.5, 70.3, 16], [5.25, 67, 5.25, 10.75, 70, 10.75],
+    [5, 59, 5, 11, 67, 11], [4.75, 51, 4.75, 11.25, 59, 11.25],
+    [4.5, 43, 4.5, 11.5, 51, 11.5], [4.25, 35, 4.25, 11.75, 43, 11.75],
+    [4, 27, 4, 12, 35, 12], [3.75, 19, 3.75, 12.25, 27, 12.25],
+    [3.5, 11, 3.5, 12.5, 19, 12.5], [3.25, 15, 3.25, 12.75, 19, 12.75],
+    [3, 3, 3, 13, 15, 13]]
+# Upstream BlockShapes.BIO_GENERATOR after Rotation.CLOCKWISE_180, in pixels.
+bio = [
+    [0, 0, 0, 16, 7, 16], [3, 14.01, 0.99, 13, 15.01, 1.99],
+    [13, 7, 0, 16, 16, 8], [0, 7, 0, 3, 16, 8],
+    [0, 7, 8, 16, 16, 16], [2, 7, 1, 14, 15, 8]]
+# Upstream BlockShapes.GAS_BURNING_GENERATOR, in pixels, in its own order.
+gas = [
+    [4, 12, 13, 12, 13, 14], [4, 11.3536, 12.6464, 12, 12.8536, 13.6464],
+    [0.5, 12, 4, 2, 13, 12], [2, 12, 4, 3, 13, 12],
+    [1, 5, 4, 2, 5, 12], [4, 5, 14, 12, 5, 15],
+    [14, 5, 4, 15, 5, 12], [4, 5, 1, 12, 5, 2],
+    [4, 12, 2, 12, 13, 3], [4, 10.6464, 2.0607, 12, 12.1464, 3.0607],
+    [12.8431, 17.0858, 4, 14.3431, 18.0858, 12], [13, 12, 4, 14, 13, 12],
+    [3, 6, 3, 13, 16, 13], [12, 5, 1, 15, 14, 4],
+    [1, 5, 1, 4, 14, 4], [1, 5, 12, 4, 14, 15], [12, 5, 12, 15, 14, 15],
+    [0, 0, 0, 16, 4, 16], [2, 4, 2, 14, 5, 14],
+    [4, 4, 0, 12, 12, 1], [15, 4, 4, 16, 12, 12],
+    [4, 4, 15, 12, 12, 16], [0, 4, 4, 1, 12, 12]]
+expect = [
+    ("wind", parse(sys.argv[1], "wind"), wind, [0, 0, 0, 16, 75.5, 16], 5468.765,
+     ([8, 0.8, 8], [8, 40, 8], [8, 72, 14]), ([1.6, 40, 1.6], [8, 78.4, 8])),
+    ("bio", parse(sys.argv[2], "bio"), bio, [0, 0, 0, 16, 16, 16], 3936.199,
+     ([8, 3.2, 8], [8, 11.2, 12], [14.4, 11.2, 4]), ([8, 15.36, 1.6], [8, 15.5, 4])),
+    ("gas", parse(sys.argv[3], "gas"), gas, [0, 0, 0, 16, 18.0858, 16], 2785.51415552,
+     ([8, 1.6, 8], [8, 11.2, 8], [13.6, 17.6, 8]), ([8, 17.6, 8], [8, 12.5, 0.48]))]
+for name, (outline, collision), upstream, want_union, want_vol, ins, outs in expect:
+    assert int(len(outline)) == len(outline) and outline, f"{name} outline count"
+    assert len(collision) > 1, f"{name} collision is {len(collision)} box(es): the template cube, not upstream's"
+    assert [0, 0, 0, 16, 16, 16] not in collision, f"{name} has the full cube in its collision"
+    for kind, bs in (("outline", outline), ("collision", collision)):
+        got = union(bs)
+        assert all(abs(g - w) < 1e-6 for g, w in zip(got, want_union)), f"{name} {kind} union {got} != {want_union}"
+    assert abs(volume(collision) - volume(outline)) < 1e-6, f"{name} outline and collision differ"
+    assert abs(volume(collision) - volume(upstream)) < 1e-6, \
+        f"{name} collision volume {volume(collision)} != upstream's {volume(upstream)}"
+    assert abs(volume(collision) - want_vol) < 1e-6, f"{name} volume {volume(collision)} != {want_vol}"
+    for p in ins:
+        assert inside(collision, p), f"{name}: {p} is not in the collision"
+    for p in outs:
+        assert not inside(collision, p), f"{name}: {p} is in the collision"
+    print(f"  parsed {name}: outline {len(outline)} box(es), collision {len(collision)} box(es), union {want_union}, volume {volume(collision):.6f} (upstream {want_vol}, cube 4096)")
+PY
+echo "== the wind collision stops a falling player above the cube; a stone cube does not =="
+# The tower segments above y=27 px are 8 px wide, narrower than the player's
+# 0.6-block (9.6 px) horizontal box, so a player centred on the tower stops on
+# the widest ledge at y=27 px (101.6875), above the full cube's 101.0. The
+# blade top at y=75.5 px is proved by the parsed box set and probes above.
+ctl tp 16.5 109 20.5
+ctl wait 80
+wind_y=$(ctl state | jq -r '.player.position[1] // 0')
+echo "  player dropped onto the wind generator: y=$wind_y"
+place 16 100 24 minecraft:stone
+ctl tp 16.5 109 24.5
+ctl wait 80
+wind_cube_y=$(ctl state | jq -r '.player.position[1] // 0')
+echo "  player dropped onto the stone control: y=$wind_cube_y"
+awk -v y="$wind_y" 'BEGIN { exit !(y > 101.6 && y < 101.8) }' \
+    || fail "the player did not stop on the wind generator's 27-px tower ledge (y=$wind_y, expected ~101.6875)"
+awk -v y="$wind_cube_y" 'BEGIN { exit !(y > 100.9 && y < 101.1) }' \
+    || fail "the stone control did not keep the full cube (y=$wind_cube_y, expected 101.0)"
+ctl tp 0.5 100 3.5 >/dev/null
+ctl wait 4
+if [ "$SELFTEST" = wind-shape ]; then
+    fail "SELFTEST=wind-shape flipped: the parsed wind/bio/gas collisions are upstream's own box shapes (volumes 5468.765/3936.199/2785.51415552) and a dropped player stands at $wind_y on the wind tower ledge as it should (selftest: must fail)"
+fi
+
 
 echo "== the Advanced Solar Generator emits down and front at the doubled average peak =="
 # Jar rule (this slice): ENERGY_SIDES = {FRONT, BOTTOM} at
@@ -3327,4 +3459,4 @@ if [ "$SELFTEST" = 1 ]; then
     echo "SELFTEST finished without failing (this is a bug in the test)"
     exit 1
 fi
-echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, a pump beside an unfuelled generator fills its lava tank through the fluid capability so the lava rises and the temp climbs above 300.0 K with an empty fuel slot while the same generator without the pump stays at lava 0 and 300.0 K, idle generators read active=false and burning ones (hopper-fed and pump-fed with an empty fuel slot) read active=true in their block state, a comparator beside the pump-fed generator reads its tank fill on the vanilla scale while stone reads 0, coal clicked into a fresh generator through its opened menu is consumed into lava with burning true and active=true, a solar generator at a clear noon produces the jar's exact FE/t with active=true and no fuel while its shaded twin under a roof and itself at night produce 0 inactive, wind generators produce the jar's exact altitude-interpolated FE/t (173 FE/t at y=100 with active=true, 480 FE/t clamped at the y=315 ceiling, 0 inactive under a roof over the +4 cell), a preloaded solar generator emits down into a basic energy cube below at the doubled plains peak while the cube above stays at 0, an advanced solar generator at a clear noon produces the jar's exact FE/t averaged over its nine sky cells (264 FE/t in the plains, cells 9/9) with active=true while its roofed twin and itself at night produce 0 inactive, and a preloaded advanced generator emits into a basic energy cube below and in front at the doubled average peak (528 FE/t in the plains) by exact tick-stamped accounting while the cube above stays at 0, and with cubes on both emit faces at once the doubled average peak is one total split between them by exact tick-stamped accounting, and the FE, lava and heat survive a save and relaunch, an idle heat generator emits no block light while a burning one's cell reads the jar's light 13, a charged heat generator broken in survival drops an item carrying its exact FE and lava (parsed from its own block-entity data) and placing that item restores the FE and lava exactly with the heat decayed from its broken value rather than reset to ambient, and its opened menu lays out the container slots with the lava gauge and power bar drawn from the published data (half-buffer screenshot differs from the first), and a bio generator fed a c:fuels/bio item through its container burns it into bioethanol at the jar's exact 350 FE/t with active=true and a 350 x elapsed-ticks buffer growth, a non-tagged item never converts, its comparator reads the tank on the vanilla scale, and a full buffer produces nothing without burning the tank down, and a gas generator fed ethene through its chemical tank burns it at the jar's data-map 705 FE/t with active=true and block light 13, its tank draining, its comparator reading the tank and its front cube charged while a full buffer burns nothing, and 100 mB of hydrogen burning out to exactly 20,000 FE, and a preloaded wind generator emits its doubled 960 FE/t maximum split across basic energy cubes on its front and bottom faces (480 FE/t each by exact tick-stamped accounting) while a cube behind it stays at 0, and a fission reactor built from the mod's own casing, port, fuel and control-rod blocks forms only when every fuel column has its control rod directly on top (the refusal names it otherwise), a fuelled active reactor heats by its parsed burn rate x 1,000,000 J/mB over the parsed tick bracket against its casing heat capacity while an unfuelled one stays at ambient, and water fed to the port boils into steam and cools the core, and its port's mode state cycles input -> output_waste -> output_coolant -> input by a click, an output_coolant port passing the controller's whole steam (and an output_waste port its waste) into an adjacent tank conserved with the controller drained to zero, while an input-mode port pushes nothing into it and only the input-mode port's water is drained by the reactor, and a fusion reactor built from the mod's own frame, port, controller and laser focus matrix blocks forms at exactly 5x5x5 with the controller at the top face centre only when the face grid and interior are valid (the refusals name the illegal inner block, the invalid frame and a controller conflict), a 2 GJ laser charge heats its plasma by energy/10 to 200,000,300 K from cold, a 1,000 mB D-T charge ignites only above 100,000,000 K, and the whole plasma/case/fuel/energy recurrence over the parsed tick bracket replays exactly from the before state while water fed to the port boils into steam and cools the case below the dry expectation and a cube above the controller is charged, and a chargeable tablet in the heat generator's opened-menu energy slot keeps its charge while the buffer is full and drains completely into it when the buffer is emptied, the buffer gaining exactly the charge the tablet lost while an empty-slot generator gains nothing of its own, and a turbine rotor starts empty so the casing refuses to form until Turbine Blades are installed on it (one blade forms with the halved multiplier and the jar's exact recurrence, the second doubles it, and a third use is refused by the rotor's cap, a sneak-click then takes one housed blade back into the hand (the rotor's saved count 2 -> 1) and a rotor broken in survival in the same leg drops exactly its one housed blade as a picked-up turbine_blade item, the solar generator's block entity publishes its ten-box panel shape as both outline and collision (the level reads upstream's boxes with the panel top half a block up, not the template cube) so a player dropped onto it stops at 100.5 while the same drop onto a stone cube stops at the cube's top, and the advanced solar generator's block entity publishes its tall three-block model shape as both outline and collision (the level reads boxes spanning three blocks, not the template cube) so a player dropped onto it stops above its own cell while the same drop onto a stone cube stops at the cube's top)"
+echo "PASS: a fuelled heat generator converts coal into lava, burns 10 mB/t and makes 112 FE/t into its own 160,000 FE buffer, an unfuelled one makes nothing, a full buffer produces no FE while a drained one resumes, its facing side emits the buffer into an adjacent acceptor at the same 112 FE/t while the opposite side never is, a pump beside an unfuelled generator fills its lava tank through the fluid capability so the lava rises and the temp climbs above 300.0 K with an empty fuel slot while the same generator without the pump stays at lava 0 and 300.0 K, idle generators read active=false and burning ones (hopper-fed and pump-fed with an empty fuel slot) read active=true in their block state, a comparator beside the pump-fed generator reads its tank fill on the vanilla scale while stone reads 0, coal clicked into a fresh generator through its opened menu is consumed into lava with burning true and active=true, a solar generator at a clear noon produces the jar's exact FE/t with active=true and no fuel while its shaded twin under a roof and itself at night produce 0 inactive, wind generators produce the jar's exact altitude-interpolated FE/t (173 FE/t at y=100 with active=true, 480 FE/t clamped at the y=315 ceiling, 0 inactive under a roof over the +4 cell), a preloaded solar generator emits down into a basic energy cube below at the doubled plains peak while the cube above stays at 0, an advanced solar generator at a clear noon produces the jar's exact FE/t averaged over its nine sky cells (264 FE/t in the plains, cells 9/9) with active=true while its roofed twin and itself at night produce 0 inactive, and a preloaded advanced generator emits into a basic energy cube below and in front at the doubled average peak (528 FE/t in the plains) by exact tick-stamped accounting while the cube above stays at 0, and with cubes on both emit faces at once the doubled average peak is one total split between them by exact tick-stamped accounting, and the FE, lava and heat survive a save and relaunch, an idle heat generator emits no block light while a burning one's cell reads the jar's light 13, a charged heat generator broken in survival drops an item carrying its exact FE and lava (parsed from its own block-entity data) and placing that item restores the FE and lava exactly with the heat decayed from its broken value rather than reset to ambient, and its opened menu lays out the container slots with the lava gauge and power bar drawn from the published data (half-buffer screenshot differs from the first), and a bio generator fed a c:fuels/bio item through its container burns it into bioethanol at the jar's exact 350 FE/t with active=true and a 350 x elapsed-ticks buffer growth, a non-tagged item never converts, its comparator reads the tank on the vanilla scale, and a full buffer produces nothing without burning the tank down, and a gas generator fed ethene through its chemical tank burns it at the jar's data-map 705 FE/t with active=true and block light 13, its tank draining, its comparator reading the tank and its front cube charged while a full buffer burns nothing, and 100 mB of hydrogen burning out to exactly 20,000 FE, and a preloaded wind generator emits its doubled 960 FE/t maximum split across basic energy cubes on its front and bottom faces (480 FE/t each by exact tick-stamped accounting) while a cube behind it stays at 0, and a fission reactor built from the mod's own casing, port, fuel and control-rod blocks forms only when every fuel column has its control rod directly on top (the refusal names it otherwise), a fuelled active reactor heats by its parsed burn rate x 1,000,000 J/mB over the parsed tick bracket against its casing heat capacity while an unfuelled one stays at ambient, and water fed to the port boils into steam and cools the core, and its port's mode state cycles input -> output_waste -> output_coolant -> input by a click, an output_coolant port passing the controller's whole steam (and an output_waste port its waste) into an adjacent tank conserved with the controller drained to zero, while an input-mode port pushes nothing into it and only the input-mode port's water is drained by the reactor, and a fusion reactor built from the mod's own frame, port, controller and laser focus matrix blocks forms at exactly 5x5x5 with the controller at the top face centre only when the face grid and interior are valid (the refusals name the illegal inner block, the invalid frame and a controller conflict), a 2 GJ laser charge heats its plasma by energy/10 to 200,000,300 K from cold, a 1,000 mB D-T charge ignites only above 100,000,000 K, and the whole plasma/case/fuel/energy recurrence over the parsed tick bracket replays exactly from the before state while water fed to the port boils into steam and cools the case below the dry expectation and a cube above the controller is charged, and a chargeable tablet in the heat generator's opened-menu energy slot keeps its charge while the buffer is full and drains completely into it when the buffer is emptied, the buffer gaining exactly the charge the tablet lost while an empty-slot generator gains nothing of its own, and a turbine rotor starts empty so the casing refuses to form until Turbine Blades are installed on it (one blade forms with the halved multiplier and the jar's exact recurrence, the second doubles it, and a third use is refused by the rotor's cap, a sneak-click then takes one housed blade back into the hand (the rotor's saved count 2 -> 1) and a rotor broken in survival in the same leg drops exactly its one housed blade as a picked-up turbine_blade item, the solar generator's block entity publishes its ten-box panel shape as both outline and collision (the level reads upstream's boxes with the panel top half a block up, not the template cube) so a player dropped onto it stops at 100.5 while the same drop onto a stone cube stops at the cube's top, and the advanced solar generator's block entity publishes its tall three-block model shape as both outline and collision (the level reads boxes spanning three blocks, not the template cube) so a player dropped onto it stops above its own cell while the same drop onto a stone cube stops at the cube's top, and the wind, bio and gas generators' block entities publish their own upstream shapes (21, 6 and 23 boxes with volumes 5468.765, 3936.199 and 2785.51415552, not the template cube) so a player dropped onto the wind generator stands on its 27-px tower ledge at y=101.6875 while the same drop onto a stone cube stops at the cube top)"

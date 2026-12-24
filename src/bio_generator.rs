@@ -19,8 +19,8 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    BIO_CAPACITY, BIO_MAX_OUTPUT, BIO_TANK_CAPACITY, BioGenerator, bio_comparator_strength,
-    fuel_value,
+    BIO_CAPACITY, BIO_MAX_OUTPUT, BIO_TANK_CAPACITY, BioGenerator, HorizontalFacing,
+    bio_comparator_strength, bio_generator_shape, fuel_value,
 };
 
 /// The second block of this slice family; the block entity type declared for
@@ -206,6 +206,19 @@ fn sync_active(host: &mut dyn ServerHost, pos: [i32; 3], active: bool) {
     let _ = host.set_block_property(pos, "active", if active { "true" } else { "false" });
 }
 
+/// Publish the block's outline and collision from its block entity
+/// (`shapes_from_block_entity`): upstream's `AttributeCustomShape` over
+/// `BlockShapes.BIO_GENERATOR`, turned 180 degrees and rotated with the
+/// block's `facing` as the model is.
+fn publish_bio_shape(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
+    let facing = match level.block_property(&*host, pos, "facing") {
+        Some(name) => HorizontalFacing::of(&name),
+        None => HorizontalFacing::North,
+    };
+    let boxes = bio_generator_shape(facing);
+    crate::publish_shape(host, level, pos, &boxes);
+}
+
 /// What `/mekanismgenerators info` prints about one bio generator.
 pub(crate) struct Sight {
     pub(crate) id: String,
@@ -368,6 +381,7 @@ impl BlockEntityPart for BioGeneratorPart {
         if let Some(level) = level {
             emit_front(host, level, pos, &mut state);
             sync_active(host, pos, tick.active());
+            publish_bio_shape(host, level, pos);
             crate::signal::publish(host, level, pos, bio_comparator_strength(state.biofuel));
         }
         write(&mut saved, &state, tick.produced, tick.burned);

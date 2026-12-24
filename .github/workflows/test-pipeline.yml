@@ -492,12 +492,79 @@ jobs:
           key: pinlauncher-${{ env.SDK_PIN }}-v1
           restore-keys: |
             pinlauncher-${{ env.SDK_PIN }}-
+      - name: Stage the three-mod e2e folder (this mod + mekanism + rangedpumps)
+        run: |
+          STAGE="$RUNNER_TEMP/e2e-mods"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/mekanismgenerators"
+          tar -C "$PWD" --exclude=./target --exclude=./Cargo.lock --exclude=./.git \
+              --exclude=./.launcher-bin --exclude=./.launcher-pinbuilt --exclude=./.minecraft \
+              --exclude=./.hmod-tool --exclude=./.sdk-cache --exclude=./e2e-shots \
+              -cf - . | tar -C "$STAGE/mekanismgenerators" -xf -
+          # The parent's c666da0-green test branch and rangedpumps main are re-pinned
+          # to this port's campaign pin in staging only; the author repos stay read-only.
+          git clone --depth 1 -b test/github-actions-mekanism https://github.com/AdLf0208/mekanism.git "$STAGE/mekanism"
+          git clone --depth 1 https://github.com/AdLf0208/ranged_pumps.git "$STAGE/rangedpumps"
+          mixins=$(python3 -c "import tomllib;print(tomllib.load(open('horizon-mod.toml','rb'))['native']['mixins'])")
+          game=$(python3 -c "import tomllib;print(tomllib.load(open('horizon-mod.toml','rb'))['native']['game'])")
+          for d in "$STAGE/mekanism" "$STAGE/rangedpumps"; do
+            rm -rf "$d/.horizon"
+            sed -i 's/^horizon = ".*"/horizon = "'"$SDK_PIN"'"/; s/^mixins = ".*"/mixins = "'"$mixins"'"/; s/^game = ".*"/game = "'"$game"'"/' "$d/horizon-mod.toml"
+          done
+          # Parent staging adaptation to ee172b7 (staging only; the parent port tree
+          # is untouched): ModContainer/ModEnergyBuffer lost the `facing` field, and
+          # Registrar::block_capability split its lazy-offer form to block_capability_offer.
+          python3 - "$STAGE/mekanism/src/support.rs" <<'PY'
+          import re, sys
+          path = sys.argv[1]
+          text = open(path).read()
+          text = re.sub(r'^        facing: None,\n', '', text, flags=re.M)
+          old = 'registrar.block_capability(&ENERGY, &key, move |_, _, _, _, entity, offer| {'
+          new = 'registrar.block_capability_offer(&ENERGY, &key, move |_, _, _, _, entity, offer| {'
+          if old not in text:
+              sys.exit('mekanism staging: the block_capability call moved; update the staging patch')
+          text = text.replace(old, new, 1)
+          # Registrar::block_entity_capability split its lazy-offer form out to
+          # block_entity_capability_offer* at ee172b7 (the 4-arg offer closures).
+          text = text.replace('block_entity_capability_before_game(', 'block_entity_capability_offer_before_game(')
+          text = text.replace('block_entity_capability(', 'block_entity_capability_offer(')
+          open(path, 'w').write(text)
+          print('mekanism: removed facing fields and switched the offer capability registrations (staging only)')
+          PY
+          # rangedpumps main still carries the legacy {"item": ...} recipe ingredient
+          # objects, which the pin rejects (fatal at startup). Convert in staging only.
+          python3 - "$STAGE/rangedpumps" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          def conv(v):
+              if isinstance(v, dict):
+                  if set(v) == {"item"} and isinstance(v["item"], str):
+                      return v["item"]
+                  if set(v) == {"tag"} and isinstance(v["tag"], str):
+                      return "#" + v["tag"]
+                  return {k: conv(x) for k, x in v.items()}
+              if isinstance(v, list):
+                  return [conv(x) for x in v]
+              return v
+          changed = 0
+          for p in sorted(root.rglob("*.json")):
+              if "recipe" not in p.parts:
+                  continue
+              doc = json.loads(p.read_text())
+              new = conv(doc)
+              if new != doc:
+                  p.write_text(json.dumps(new, indent=2) + "\n")
+                  changed += 1
+          print(f"rangedpumps: converted {changed} recipe file(s) to the string ingredient form (staging only)")
+          PY
+          for d in "$STAGE"/*/; do echo "  $d $(grep -m1 '^horizon =' "$d/horizon-mod.toml" 2>/dev/null) $(grep -m1 '^mixins =' "$d/horizon-mod.toml" 2>/dev/null) $(grep -m1 '^game =' "$d/horizon-mod.toml" 2>/dev/null)"; done
+          echo "STAGE=$STAGE" >> "$GITHUB_ENV"
       - name: native-build, released launcher (sets calls_refused on SDK calls refusal)
         id: nativebuild
         shell: bash
         run: |
           set +e
-          timeout 2400 "$LAUNCHER" native-build "$PWD" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build.log" 2>&1
+          timeout 2400 "$LAUNCHER" native-build "$STAGE" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build.log" 2>&1
           code=$?
           tail -n 30 "$RUNNER_TEMP/native-build.log"
           echo "EXIT:$code" | tee -a "$RUNNER_TEMP/native-build.log"
@@ -554,7 +621,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          timeout 2400 "$PWD/.launcher-pinbuilt/horizon-launcher" native-build "$PWD" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build-pinbuilt.log" 2>&1
+          timeout 2400 "$PWD/.launcher-pinbuilt/horizon-launcher" native-build "$STAGE" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build-pinbuilt.log" 2>&1
           code=$?
           tail -n 30 "$RUNNER_TEMP/native-build-pinbuilt.log"
           echo "EXIT:$code" | tee -a "$RUNNER_TEMP/native-build-pinbuilt.log"

@@ -25,5 +25,6 @@
   },
   "default_state": {
     "active": "false"
-  }
+  },
+  "shapes_from_block_entity": true
 }

@@ -1,6 +1,6 @@
 id = "mekanismgenerators"
 name = "Mekanism: Generators"
-version = "0.2.28"
+version = "0.2.29"
 description = """A port of Mekanism: Generators for Horizon: the Heat Generator and the Solar Generator. One block
 whose fuel slot turns burnable items into lava, a 24,000 mB lava tank, a heat capacitor fed by the
 burning lava, the lava beside it and an ultrawarm dimension, and a 160,000 FE buffer filled by the

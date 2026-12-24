@@ -23,17 +23,23 @@ emission and `/mekanismgenerators info` readout:
   its block entity, not the template cube.
 - `mekanismgenerators:wind_generator` — altitude, into **200,000 FE**
   (60–480 FE/t), emitted front and down with the doubled maximum split
-  between the acceptors on those faces.
+  between the acceptors on those faces. Its outline and collision are
+  upstream's own 21-box turbine shape (reaching y=75.5 pixels, rotated with
+  its `facing`), published by its block entity, not the template cube.
 - `mekanismgenerators:advanced_solar_generator` — nine sky cells averaged,
   into **200,000 FE** (264 FE/t at a plains noon), emitted front and down
   with the doubled maximum split between the acceptors on those faces.
 - `mekanismgenerators:bio_generator` — `c:fuels/bio` items become bioethanol
   (200 mB an item, 1,800 a block) in a 24,000 mB tank, burned a mB a tick into
-  **160,000 FE** at the jar's **350 FE/t**, emitted from the front face.
+  **160,000 FE** at the jar's **350 FE/t**, emitted from the front face. Its
+  outline and collision are upstream's own 6-box shape (rotated 180 and with
+  its `facing`), published by its block entity, not the template cube.
 - `mekanismgenerators:gas_burning_generator` — a `ChemicalFuel` (ethene,
   705 FE/t over 40 ticks a mB; hydrogen, 200 FE/t a tick a mB) from an
   **18,000 mB** chemical tank into **200,000 FE**, emitted from the front face,
-  with its `active` state, light 13 and comparator. The tank is fed in game by
+  with its `active` state, light 13 and comparator. Its outline and collision
+  are upstream's own 23-box shape (rotated with its `facing`), published by
+  its block entity, not the template cube. The tank is fed in game by
   `/mekanismgenerators gas` (the chemical item path has no item here).
 - `mekanismgenerators:fission_reactor_casing` (+ `fission_reactor_port`,
   `fission_fuel_assembly`, `control_rod_assembly`) — the **Fission Reactor

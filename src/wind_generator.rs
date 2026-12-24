@@ -16,8 +16,8 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    WIND_CAPACITY, WIND_GENERATION_MAX, WIND_MAX_OUTPUT, WindEnvironment, WindGenerator,
-    split_emit, wind_max_y, wind_min_y,
+    HorizontalFacing, WIND_CAPACITY, WIND_GENERATION_MAX, WIND_MAX_OUTPUT, WindEnvironment,
+    WindGenerator, split_emit, wind_generator_shape, wind_max_y, wind_min_y,
 };
 
 /// The slice's third block; the block entity type declared for it carries
@@ -285,6 +285,19 @@ fn sync_active(host: &mut dyn ServerHost, pos: [i32; 3], active: bool) {
     let _ = host.set_block_property(pos, "active", if active { "true" } else { "false" });
 }
 
+/// Publish the block's outline and collision from its block entity
+/// (`shapes_from_block_entity`): upstream's `AttributeCustomShape` over
+/// `BlockShapes.WIND_GENERATOR`, rotated with the block's `facing` as the
+/// model is (the solar generator's pattern).
+fn publish_wind_shape(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
+    let facing = match level.block_property(&*host, pos, "facing") {
+        Some(name) => HorizontalFacing::of(&name),
+        None => HorizontalFacing::North,
+    };
+    let boxes = wind_generator_shape(facing);
+    crate::publish_shape(host, level, pos, &boxes);
+}
+
 /// The generator's behaviour: a block entity, ticked on the server.
 pub(crate) struct WindGeneratorPart;
 
@@ -330,6 +343,7 @@ impl BlockEntityPart for WindGeneratorPart {
         if let Some(level) = level {
             emit(host, level, pos, &mut state);
             sync_active(host, pos, tick.active());
+            publish_wind_shape(host, level, pos);
         }
         let above = crate::runtime::wind_above_y(&environment);
         let min_y = wind_min_y(&environment);
